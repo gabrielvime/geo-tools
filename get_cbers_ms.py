@@ -37,7 +37,7 @@ def main(fusion:str='gram-schmidt'):
         for idx, row in gdf.iterrows():
             print(f'\n {idx} - id: {row['id']} - processo: {row['processo']} \n')
 
-            if row['processo'] != '855218/1995':
+            if row['processo'] != '850922/2014':
                 continue
 
             polygon = row['geometry'].envelope
@@ -122,12 +122,13 @@ def main(fusion:str='gram-schmidt'):
                 reference_gs_pan = pansharpening.gram_schmidt(pan=global_pan, ms=global_imagery, params=True)
                 global_fused = pansharpening.gram_schmidt(pan=global_pan, ms=global_imagery, params=reference_gs_pan)
 
-            pansharpening.save_gs_params('cbers_gs_params.npz', reference_gs_pan)
+            pansharpening.save_gs_params(filepath='cbers_gs_params.npz', params=reference_gs_pan)
 
             csv_metadata['PANSHARPENING'] = fusion
 
             if normalization_value is None:
-                normalization_value = normalize.winsorization_min_max(band=global_fused, values=True)    
+                normalization_value = normalize.winsorization_min_max(band=global_fused, values=True)
+
 
             ndvi = indexes.ndvi(nir=global_fused[:,:, 3], red=global_fused[:,:, 0])
             ndwi = indexes.ndwi(green=global_fused[:,:, 1], nir=global_fused[:,:, 3])
@@ -139,9 +140,19 @@ def main(fusion:str='gram-schmidt'):
 
             np.savez('normalization_bounds.npz', values=normalization_value)
 
+            npz_file = np.load("normalization_bounds.npz")
+
+
+            norm_values = npz_file["values"]
+
+            print(f'\n normalization: \n {normalization_value}')
+
+            print(f'\n normalization: \n {norm_values}')
+
             exit()
 
-            global_fus_norm = normalize.winsorization_min_max(band=global_fused, values=False)
+
+            global_fus_norm = normalize.winsorization_min_max(band=global_fused, values=normalization_value)
             
             ndvi = (ndvi + 1) / 2
             ndwi = (ndwi + 1) / 2
@@ -238,7 +249,7 @@ def main(fusion:str='gram-schmidt'):
     
             for idx, tile_tuple in enumerate(tiles):
 
-                print(f'\n STARTING FOR {idx} OF {total_parts}\n')
+                print(f'\n STARTING FOR {idx + 1} OF {total_parts}\n')
 
                 part = f'{idx}-{total_parts}'
                 csv_metadata['PARTE'] = part
@@ -254,7 +265,7 @@ def main(fusion:str='gram-schmidt'):
                         "transform": transform
                     })
                   
-                fused_name = f'{source}_{row['id']}_{csv_metadata['PROCESSO'].replace('/', '-')}_{str(csv_metadata['DATA'])}_{fusion}_normalized_{idx}-{total_parts}.tiff'
+                fused_name = f'{source}_{row['id']}_{csv_metadata['PROCESSO'].replace('/', '-')}_{str(csv_metadata['DATA'])}_{fusion}_normalized_{idx + 1}-{total_parts}_TEST.tiff'
                 csv_metadata['NOME'] = fused_name
 
                 # print(csv_metadata)
@@ -290,10 +301,6 @@ def main(fusion:str='gram-schmidt'):
                 print(f'saved part {part}')
                 
 
-
-                del global_fus_norm
-                del tiles
-                collected = gc.collect()
                 print()
 
             print('ALL DONE')

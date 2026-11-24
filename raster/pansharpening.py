@@ -347,8 +347,13 @@ from pathlib import Path
 import numpy as np
 
 
-def save_gs_params(filepath: str | Path, params: GSParams) -> None:
+def save_gs_params(
+    filepath: str | Path, 
+    params: GSParams
+) -> None:
+
     weights, sim_mean, ms_means, phi, pan_mean, pan_std, sim_std = params
+    print(f'saved Gram-Schmidt parameters.')
     np.savez(
         filepath,
         weights=weights,
@@ -363,6 +368,7 @@ def save_gs_params(filepath: str | Path, params: GSParams) -> None:
 
 def load_gs_params(filepath: str | Path) -> GSParams:
     with np.load(filepath) as data:
+        print(f'loaded Gram-Schmidt parameters.')
         return (
             data["weights"].astype(np.float32),
             float(data["sim_mean"]),
