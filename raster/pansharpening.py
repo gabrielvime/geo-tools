@@ -349,13 +349,15 @@ import numpy as np
 
 def save_gs_params(
     filepath: str | Path, 
-    params: GSParams
+    params: GSParams,
+    reference: str
 ) -> None:
 
     weights, sim_mean, ms_means, phi, pan_mean, pan_std, sim_std = params
-    print(f'saved Gram-Schmidt parameters.')
+    print(f'saved Gram-Schmidt parameters from {reference}.')
     np.savez(
         filepath,
+        reference=reference,
         weights=weights,
         sim_mean=np.array(sim_mean, dtype=np.float64),
         ms_means=ms_means,
@@ -368,7 +370,7 @@ def save_gs_params(
 
 def load_gs_params(filepath: str | Path) -> GSParams:
     with np.load(filepath) as data:
-        print(f'loaded Gram-Schmidt parameters.')
+        print(f'loaded Gram-Schmidt parameters {data["reference"]}.')
         return (
             data["weights"].astype(np.float32),
             float(data["sim_mean"]),

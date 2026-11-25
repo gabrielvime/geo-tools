@@ -24,7 +24,12 @@ def main(fusion:str='gram-schmidt'):
 
     save_dir = './PA/CBERS'
 
-    normalization_value = None
+    # load saved values
+
+    ref_gs_params = pansharpening.load_gs_params("cbers_gs_params.npz")
+    npz_file = np.load("normalization_bounds.npz")
+    normalization_values = (npz_file["p1"], npz_file["p99"])
+    print(f'loaded norm values from {npz_file["reference"]}')
 
     for file in shapes_list:
 
@@ -33,11 +38,14 @@ def main(fusion:str='gram-schmidt'):
         # get geoDATAFRAME
         gdf = shape_tools.gdf(config.SHAPE_PATH + '/' + file)     
 
+
         # iterate over geometries
         for idx, row in gdf.iterrows():
-            print(f'\n {idx} - id: {row['id']} - processo: {row['processo']} \n')
 
-            if row['processo'] != '850922/2014':
+            processo = row['processo'] 
+            print(f'\n {idx} - id: {row['id']} - processo: {processo} \n')
+
+            if processo == '850922/2014':
                 continue
 
             polygon = row['geometry'].envelope
@@ -119,16 +127,11 @@ def main(fusion:str='gram-schmidt'):
             if fusion == 'gsa':
                 global_fused, _ = pansharpening.gsa(pan=global_pan, ms=global_imagery)
             elif fusion == 'gram-schmidt':
-                reference_gs_pan = pansharpening.gram_schmidt(pan=global_pan, ms=global_imagery, params=True)
-                global_fused = pansharpening.gram_schmidt(pan=global_pan, ms=global_imagery, params=reference_gs_pan)
+                # gs_params = pansharpening.gram_schmidt(pan=global_pan, ms=global_imagery, params=True)
+                global_fused = pansharpening.gram_schmidt(pan=global_pan, ms=global_imagery, params=ref_gs_params)
 
-            pansharpening.save_gs_params(filepath='cbers_gs_params.npz', params=reference_gs_pan)
-
+            # pansharpening.save_gs_params(filepath="cbers_gs_params.npz", params=gs_params, reference=processo)
             csv_metadata['PANSHARPENING'] = fusion
-
-            if normalization_value is None:
-                normalization_value = normalize.winsorization_min_max(band=global_fused, values=True)
-
 
             ndvi = indexes.ndvi(nir=global_fused[:,:, 3], red=global_fused[:,:, 0])
             ndwi = indexes.ndwi(green=global_fused[:,:, 1], nir=global_fused[:,:, 3])
@@ -137,22 +140,12 @@ def main(fusion:str='gram-schmidt'):
             # normalize all
             print(f'normalizing...')
 
+            # p1, p99 = normalize.winsorization_min_max(band=global_fused, values=True)
 
-            np.savez('normalization_bounds.npz', values=normalization_value)
-
-            npz_file = np.load("normalization_bounds.npz")
-
-
-            norm_values = npz_file["values"]
-
-            print(f'\n normalization: \n {normalization_value}')
-
-            print(f'\n normalization: \n {norm_values}')
-
-            exit()
+            # np.savez("normalization_bounds.npz", p1=p1, p99=p99, reference=processo)
 
 
-            global_fus_norm = normalize.winsorization_min_max(band=global_fused, values=normalization_value)
+            global_fus_norm = normalize.winsorization_min_max(band=global_fused, values=normalization_values)
             
             ndvi = (ndvi + 1) / 2
             ndwi = (ndwi + 1) / 2
@@ -265,7 +258,7 @@ def main(fusion:str='gram-schmidt'):
                         "transform": transform
                     })
                   
-                fused_name = f'{source}_{row['id']}_{csv_metadata['PROCESSO'].replace('/', '-')}_{str(csv_metadata['DATA'])}_{fusion}_normalized_{idx + 1}-{total_parts}_TEST.tiff'
+                fused_name = f'{source}_{row['id']}_{csv_metadata['PROCESSO'].replace('/', '-')}_{str(csv_metadata['DATA'])}_{fusion}_normalized_{idx + 1}-{total_parts}_SAVED.tiff'
                 csv_metadata['NOME'] = fused_name
 
                 # print(csv_metadata)
