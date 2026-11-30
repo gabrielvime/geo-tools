@@ -1,4 +1,5 @@
 import numpy as np
+from type_aliases import ImageCHW, ImageHWC, ImageT
 
 
 def winsorization_min_max(
@@ -31,3 +32,31 @@ def winsorization_min_max(
     rescaled_band = (clipped_band - low) / denom
 
     return rescaled_band.astype(np.float32)
+
+
+import numpy as np
+
+
+def rad_scaling_10bit(image: ImageT, clip_physical: bool = True) -> ImageT:
+    """Normalizes CBERS-4A WPM imagery (10-bit quantization) to [0.0, 1.0].
+
+    Scales raw or pan-sharpened Digital Numbers (0-1023) by the sensor's
+    radiometric ceiling without percentile clipping, preserving dynamic range
+    across water bodies, forest canopy, dirt roads, and mining pits.
+
+    Args:
+        image: Input 3D array (HWC or CHW) with raw or fused DN values.
+        clip_physical: If True, clips values outside the physical [0.0, 1.0]
+            sensor bounds (e.g., negative ringing from pan-sharpening) and
+            replaces NaNs with 0.0. Defaults to True.
+
+    Returns:
+        Normalized float32 array preserving the input layout (`ImageT`).
+    """
+    scaled = image.astype(np.float32) / 1023.0
+
+    if clip_physical:
+        scaled = np.nan_to_num(scaled, nan=0.0, posinf=1.0, neginf=0.0)
+        scaled = np.clip(scaled, 0.0, 1.0)
+
+    return scaled  # type: ignore[return-value]
