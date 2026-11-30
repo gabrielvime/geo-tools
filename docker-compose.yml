@@ -1,8 +1,18 @@
 services:
   geotools:
     build: .
-    user: "${UID:-1000}:${GID:-1000}" # to not run as root and mess like i did
+    user: "${UID:-1000}:${GID:-1000}" # to not run as root and mess folder permissions
+    network_mode: host
+    working_dir: ${PWD}
     volumes:
       - .:/app
+      - .:${PWD}
     environment:
       - PYTHONUNBUFFERED=1
+      - IPYTHONDIR=/tmp/.ipython
+      - JUPYTER_RUNTIME_DIR=/tmp/jupyter
+    command: >
+      python -m spyder_kernels.console
+      --matplotlib=inline
+      --ip=127.0.0.1
+      -f=${PWD}/spyder-kernel.json

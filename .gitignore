@@ -21,6 +21,10 @@ tempCodeRunnerFile.py
 .vscode/
 .idea/
 
+### SPYDER FILES
+
+spyder-kernel.json
+
 # FOLDERS
 
 /processos_filtrados/
