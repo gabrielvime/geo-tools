@@ -370,7 +370,7 @@ def save_gs_params(
 
 def load_gs_params(filepath: str | Path) -> GSParams:
     with np.load(filepath) as data:
-        print(f'loaded Gram-Schmidt parameters {data["reference"]}.')
+        print(f'loaded Gram-Schmidt parameters from {data["reference"]}.')
         return (
             data["weights"].astype(np.float32),
             float(data["sim_mean"]),
