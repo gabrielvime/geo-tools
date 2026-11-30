@@ -54,8 +54,8 @@ def getData(
                 raise
         
     if not items:
-        print(f'no scenes obtained from given parameters')
-        return
+        raise ValueError('No scenes obtained from given parameters.')
+
 
     print()
     print(f'getting scenes from:')
@@ -224,7 +224,7 @@ def getData(
   
                 
             # file saving
-            print(f'saving file...')
+            print(f'saving data...')
             return (image, out_meta, metadata)
 
             success = True
@@ -240,4 +240,4 @@ def getData(
             continue
 
     if not success:
-        print("error: no scene found")
+        raise ValueError("error: no scene found")
