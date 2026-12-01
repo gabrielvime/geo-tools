@@ -8,156 +8,182 @@ import gc
 import geopandas as gpd
 import numpy as np
 from pathlib import Path
-
-from PIL import Image
 import rasterio
-from datetime import date, timedelta, datetime
-from scipy import ndimage
 import csv
-import cv2
 import time
 
-def main(fusion:str='gram-schmidt'):
+def main(fusion:str='gram-schmidt', normalization='rs_10bit'):
 
     source = 'cbers'
     shapes_list = os.listdir(config.SHAPE_PATH)
+    
+    if len(shapes_list) == 0:
+        print("No files in 'shapefiles' directory.")
+        print("Exiting...")
+        return
+    else:
+        print(f'\n  {len(shapes_list)} FILES FOUND.\n')
 
     save_dir = './PA/CBERS'
 
-    # load saved values
+    csv_metadata = {
+                'NOME': None,
+                'ID': None, 
+                'PROCESSO': None, 
+                'DATA': None, 
+                'FASE': None, 
+                'SUBSTANCIA': None, 
+                'UF': None, 
+                'BIOMA': None, 
+                'USO': None,
+                'PARTE': None,
+                'SATELITE': None,
+                'PANSHARPENING': None,
+                'NORMALIZACAO': None,
+                'ASSETS': None,
+                'TAMANHO': None,
+                'CLASSIFICACAO': 'UNCLASSIFIED'
+            }
+            
+    # CSV FILE HEADERS
+    headers = list(csv_metadata.keys())
 
-    ref_gs_params = pansharpening.load_gs_params("cbers_gs_params.npz")
-    npz_file = np.load("normalization_bounds.npz")
-    normalization_values = (npz_file["p1"], npz_file["p99"])
-    print(f'loaded norm values from {npz_file["reference"]}')
+    obtained_processes = []
 
+
+    if not os.path.isfile(save_dir + '/metadata.csv'):
+        print(f"\nNo CSV file found, writing new one.")
+        with open(save_dir + '/metadata.csv', mode='w', encoding='utf-8', newline='') as csv_file:  
+            csv_writer = csv.DictWriter(csv_file, fieldnames=headers)      
+            csv_writer.writeheader()
+
+
+    with open(save_dir + '/metadata.csv', mode="r", newline="", encoding="utf-8") as file:
+        reader = csv.DictReader(file)
+        for row in reader:
+            obtained_processes.append(row["PROCESSO"])
+    
+    obtained_processes = set(obtained_processes)
+
+    #print(f'Already obtained processes: {len(obtained_processes)}')
+
+    # %% START
     for file in shapes_list:
 
-        print(f'\n WORKING IN {str(file)}\n')
+        print("#############################################################")
+        print(f'\n  WORKING IN {str(file)}\n')
 
         # get geoDATAFRAME
-        gdf = shape_tools.gdf(config.SHAPE_PATH + '/' + file)     
+        gdf = shape_tools.gdf(config.SHAPE_PATH + '/' + file)  
+        total_process = len(gdf)
 
 
         # iterate over geometries
         for idx, row in gdf.iterrows():
 
+            print("\n------------------------------------------------------------------\n")
             processo = row['processo'] 
-            print(f'\n {idx} - id: {row['id']} - processo: {processo} \n')
+            print(f'\n  process {idx + 1}/{total_process}')
+            print(f'\n  {idx} - id: {row['id']} - processo: {processo} \n')
 
-            if processo == '850922/2014':
-                continue
-
-            polygon = row['geometry'].envelope
-
-            csv_metadata = {
-                'NOME': None,
-                'ID': row['id'], 
-                'PROCESSO': row['processo'], 
-                'DATA': None, 
-                'FASE': row['fase'], 
-                'SUBSTANCIA': row['substancia'], 
-                'UF': row['uf'], 
-                'BIOMA': row['biomas'], 
-                'USO': row['uso'],
-                'PARTE': None,
-                'SATELITE': source,
-                'PANSHARPENING': None,
-                'ASSETS': None,
-                'TAMANHO': None
-            }
-            
-            # CSV FILE HEADERS
-            headers = list(csv_metadata.keys())
-
-            # print(headers)
-
-            data_frame = gpd.GeoDataFrame(geometry=[polygon], crs=gdf.crs)
-
-            # gdf_area:float = data_frame.to_crs("EPSG:10857").area[0] / 10000
-            # target_area:float = ( (config.RESOLUTION * 2)  ** 2 ) / 10000
-
-            # print(f'calculated areas: {gdf_area} / {target_area}')
-
-            # if (gdf_area < target_area) or (gdf_area > 209):
+            # if processo in obtained_processes:
+            #     print(f"Process already downloaded.\nSkipping...")
             #     continue
 
+            if processo != '850082/2013':
+                print('(SKIP)')
+                continue
 
+            time.sleep(5)
+            polygon = row['geometry'].envelope
 
-            # gets global imagery
-            print(f'getting global imagery...')
-            global_imagery, _, metadatas = stac.getData(
-                    gdf=data_frame   , 
-                    shapefile_name="global", 
-                    source='cbers', 
-                    timeframe=config.DATETIME, 
-                    size=int(config.RESOLUTION // 4),
-                    max_size=True, 
-                    assets=['BAND3', 'BAND2', 'BAND1', 'BAND4'], 
-                    verify=False, 
-                    dec_read=1, 
-                    getAll=False
-                    )
+            csv_metadata['ID'] = row['id'] 
+            csv_metadata['FASE'] = row['fase'] 
+            csv_metadata['SUBSTANCIA'] = row['substancia']
+            csv_metadata['UF'] = row['uf'] 
+            csv_metadata['BIOMA'] = row['biomas']
+            csv_metadata['USO'] = row['uso']
+            csv_metadata['SATELITE'] = source
             
-            print(f'getting PAN')
+            data_frame = gpd.GeoDataFrame(geometry=[polygon], crs=gdf.crs)
+
+            # %% MS_IMAGERY
+
+            try:
+                # gets global imagery
+                print(f'\ngetting global imagery:\n')
+                global_imagery, _, metadatas = stac.getData(
+                        gdf=data_frame   , 
+                        shapefile_name="global", 
+                        source='cbers', 
+                        timeframe=config.DATETIME, 
+                        resolution=int(config.RESOLUTION // 4),
+                        max_size=False, 
+                        assets=['BAND3', 'BAND2', 'BAND1', 'BAND4'], 
+                        verify=False, 
+                        dec_read=1, 
+                        getAll=False
+                        )
+            except Exception as e:
+                print(e)
+                print("Skipping...")
+                continue
+            
+            print(f'\ngetting PAN:\n')
+
+            exit()
 
             target_date = str(metadatas['DATE'])
             csv_metadata['DATA'] = target_date
 
-            global_pan, temp_pan_meta, _ = stac.getData(
-                    gdf=data_frame, 
-                    shapefile_name="global_pan", 
-                    source='cbers', 
-                    timeframe=target_date, 
-                    size=config.RESOLUTION, 
-                    max_size=True,
-                    assets=['BAND0'], 
-                    verify=False, 
-                    dec_read=1, 
-                    getAll=False
-                    )
+            # %% PAN_IMAGERY
+
+            try:
+                global_pan, temp_pan_meta, _ = stac.getData(
+                        gdf=data_frame, 
+                        shapefile_name="global_pan", 
+                        source='cbers', 
+                        timeframe=target_date, 
+                        resolution=config.RESOLUTION, 
+                        max_size=True,
+                        assets=['BAND0'], 
+                        verify=False, 
+                        dec_read=1, 
+                        getAll=False
+                        )
+            except Exception as e:
+                print(e)
+                continue
 
             # makes global pan 2D
             global_pan = global_pan[:, :, 0,]
 
             print(f'pansharpeenning...')
             
-            # pansharpening
+            # %% pansharpening
 
             if fusion == 'gsa':
                 global_fused, _ = pansharpening.gsa(pan=global_pan, ms=global_imagery)
             elif fusion == 'gram-schmidt':
-                # gs_params = pansharpening.gram_schmidt(pan=global_pan, ms=global_imagery, params=True)
-                global_fused = pansharpening.gram_schmidt(pan=global_pan, ms=global_imagery, params=ref_gs_params)
+                global_fused = pansharpening.gram_schmidt(pan=global_pan, ms=global_imagery, params=False)
 
-            # pansharpening.save_gs_params(filepath="cbers_gs_params.npz", params=gs_params, reference=processo)
+            
             csv_metadata['PANSHARPENING'] = fusion
 
-            ndvi = indexes.ndvi(nir=global_fused[:,:, 3], red=global_fused[:,:, 0])
-            ndwi = indexes.ndwi(green=global_fused[:,:, 1], nir=global_fused[:,:, 3])
+            # %% NORMALIZATION
 
-
-            # normalize all
             print(f'normalizing...')
 
-            # p1, p99 = normalize.winsorization_min_max(band=global_fused, values=True)
-
-            # np.savez("normalization_bounds.npz", p1=p1, p99=p99, reference=processo)
-
-
-            global_fus_norm = normalize.winsorization_min_max(band=global_fused, values=normalization_values)
+            if normalization == "w-min-max":
+                global_fus_norm = normalize.winsorization_min_max(band=global_fused, values=normalization_values)
             
-            ndvi = (ndvi + 1) / 2
-            ndwi = (ndwi + 1) / 2
+            elif normalization ==  "rs_10bit":
+                global_fus_norm = normalize.rad_scaling_10bit(image=global_fused, clip_physical=True)
 
-            indexes_stack = np.stack((ndvi, ndwi))
-            indexes_stack = np.transpose(indexes_stack, (1, 2, 0))
-
-            # add ndvi and ndwi to global imagery
-            global_fus_norm = np.dstack([global_fus_norm, indexes_stack])         
+            csv_metadata['NORMALIZACAO'] = normalization       
             
-            # save assets meetadata
-            cbers_assets = ['RED', 'GREEN', 'BLUE', 'NIR', 'NDVI', 'NDWI']
+            # %% SAVE METADATAS
+            cbers_assets = ['RED', 'GREEN', 'BLUE', 'NIR']
             csv_metadata['ASSETS'] = cbers_assets
 
             # save metadata
@@ -172,50 +198,26 @@ def main(fusion:str='gram-schmidt'):
 
             print(f'cleaning residual memory...')
 
-            # print(f'size of GLOBAL MS: {global_imagery.nbytes / (1024 ** 2):.2f} MB')
-            # print(f'size of GLOBAL PAN: {global_pan.nbytes / (1024 ** 2):.2f} MB')
-            # print(f'size of GLOBAL FUSED: {global_fused.nbytes / (1024 ** 2):.2f} MB')
-
-            # exit()
 
             del global_imagery
             del global_pan    
             del global_fused
             del metadatas
-            # del normalized
             del temp_pan_meta
-            del ndvi
-            del ndwi
-            # del indexes_stack
-            collected = gc.collect()
+            # del ndvi
+            # del ndwi
+            gc.collect()
 
             print(f'')
 
-
-
-
-            # global_fus_norm = np.transpose(global_fus_norm, (2, 0, 1))
-            # with rasterio.open(save_dir + '/UNCLASSIFIED/' + 'GLOBAL.tiff', "w", **g_f_n_meta) as dest:
-            #         dest.write(global_fus_norm)
-            
-            # print(f'global saved')
-
-            # global_fus_norm = np.transpose(global_fus_norm, (1, 2, 0))
-
-            # exit()
-   
-            #
-            #   OK ATE AQUI
-            #
-
-            # divide global
+            # %% DIVIDE GLOBAL
 
             spatial_resolution = 2
 
             gdf_area:float = data_frame.to_crs("EPSG:10857").area[0] / 10000
             target_area:float = ( (config.RESOLUTION * spatial_resolution)  ** 2 ) / 10000
 
-            print(f'gdf area: {gdf_area}')
+            print(f'scene area: {gdf_area}')
             print(f'target area: {target_area}')
 
             if gdf_area > target_area:
@@ -232,19 +234,20 @@ def main(fusion:str='gram-schmidt'):
             else:
                 tiles = [global_fus_norm]
         
-            # create directories
-    
-            #output_dir = Path(config.SOURCES.get(source)[1])
-            #output_dir.mkdir(parents=True, exist_ok=True)
-            
+            # %% CREATE DIRECTORIES
 
             total_parts = len(tiles)
+            print(f'total parts: {total_parts}')
+            scene_dir = Path(save_dir + '/UNCLASSIFIED/' + '/' + processo.replace('/', '-'))
+            scene_dir.mkdir(parents=True, exist_ok=True)
     
+            # %% SAVE LOOP
+
             for idx, tile_tuple in enumerate(tiles):
 
                 print(f'\n STARTING FOR {idx + 1} OF {total_parts}\n')
 
-                part = f'{idx}-{total_parts}'
+                part = f'{idx + 1}-{total_parts}'
                 csv_metadata['PARTE'] = part
 
                 if total_parts == 1:
@@ -258,21 +261,12 @@ def main(fusion:str='gram-schmidt'):
                         "transform": transform
                     })
                   
-                fused_name = f'{source}_{row['id']}_{csv_metadata['PROCESSO'].replace('/', '-')}_{str(csv_metadata['DATA'])}_{fusion}_normalized_{idx + 1}-{total_parts}_SAVED.tiff'
+                fused_name = f'{source}_{processo.replace('/', '-')}_{str(csv_metadata['DATA'])}_{fusion}_{normalization}_{idx + 1}-{total_parts}.tiff'
                 csv_metadata['NOME'] = fused_name
-
-                # print(csv_metadata)
-
-                print('\n writing csv file')
-                # WRITES DATA TO CSV
-                with open(save_dir + '/metadata.csv', mode='a', encoding='utf-8', newline='') as csv_file:
-                    csv_writer = csv.DictWriter(csv_file, fieldnames=headers)
-                    # csv_writer.writeheader()
-                    csv_writer.writerow(csv_metadata)
 
                 print(f'\n saving geotiff as {fused_name}\n')
                 # SAVE GEOTIFF FILE
-                with rasterio.open(save_dir + '/UNCLASSIFIED/' + fused_name, "w", **g_f_n_meta) as dest:
+                with rasterio.open(str(scene_dir) + '/' + fused_name, "w", **g_f_n_meta) as dest:
                     dest.write(tile[:,:, 0], 1)
                     dest.set_band_description(1, 'RED')
                     
@@ -284,16 +278,22 @@ def main(fusion:str='gram-schmidt'):
 
                     dest.write(tile[:,:, 3], 4)
                     dest.set_band_description(4, 'NIR')
-
-                    dest.write(tile[:,:, 4], 5)
-                    dest.set_band_description(5, 'NDVI')
-
-                    dest.write(tile[:,:, 5], 6)
-                    dest.set_band_description(6, 'NDWI')
                 
+                print('\n writing csv file')
+                # WRITES DATA TO CSV
+                with open(save_dir + '/metadata.csv', mode='a', encoding='utf-8', newline='') as csv_file:
+                    csv_writer = csv.DictWriter(csv_file, fieldnames=headers)
+
+                    if csv_file.tell() == 0:
+                        csv_writer.writeheader()
+
+                    csv_writer.writerow(csv_metadata)
                 print(f'saved part {part}')
-                
 
+                exit()
                 print()
 
-            print('ALL DONE')
+
+            csv_metadata['PROCESSO'] = processo
+            print('DONE')
+            print("\n---------------------------------------------------------------_\n")

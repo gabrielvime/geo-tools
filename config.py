@@ -19,7 +19,7 @@ SQUARE=True
 RESOLUTION = 1024            # final square resolution
 EXPAND_FACTOR = 1.0         # expansion factor (1.0 means original size), not recommended to mess with this
 ZOOM = 18                   #XYZ Tiles Zoom
-MAX_SIZE=False
+MAX_SIZE=True
 
 DATETIME='2023-02-03/2026-08-30'
 SHAPE_PATH = 'shapefiles'

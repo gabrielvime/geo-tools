@@ -18,7 +18,7 @@ Get imagery from a shape with optional polygon border overlay
 def getData(
         gdf, shapefile_name, 
         source, timeframe=config.DATETIME, 
-        size=config.RESOLUTION, 
+        resolution=config.RESOLUTION, 
         max_size=config.MAX_SIZE,
         assets=[], 
         verify=True, 
@@ -84,7 +84,7 @@ def getData(
         metadata = {
                     'DATE': item.datetime.date(), 
                     'NAME': f'{item.id}',
-                    'SIZE': size
+                    'RESOLUTION': resolution
                     }
 
         try:
@@ -97,9 +97,7 @@ def getData(
                 band_href = item.assets[band_key].href
 
                 response = requests.head(band_href, allow_redirects=True, timeout=10)
-                size = int(response.headers.get('Content-Length', 0))
-
-                
+                size = int(response.headers.get('Content-Length', 0))               
 
                 with rasterio.open(band_href) as scene_data:
                     
@@ -108,11 +106,11 @@ def getData(
                         scene_crs = scene_data.crs
                         print(f'calculating scene bounds... ', end="", flush=True)
                         
-                        window = shape.shape_tools.window(gdf, scene_data, max_size=max_size, size=size, crs='EPSG:4326')
+                        window = shape.shape_tools.window(gdf, scene_data, max_size=max_size, size=resolution, crs='EPSG:4326', pixel_size=2)
                         transform = rasterio.windows.transform(window, scene_data.transform)
                         print(f' DONE')
 
-                    window = shape.shape_tools.window(gdf, scene_data, max_size=max_size, size=size, crs='EPSG:4326')
+                    window = shape.shape_tools.window(gdf, scene_data, max_size=max_size, size=resolution, crs='EPSG:4326')
                     
                     # get band data
                     # generally comes as np.ndarray(nd.dtype(np.int16))
@@ -137,12 +135,13 @@ def getData(
 
                         band_array = scene_data.read(
                             1, 
-                            window=window, 
-                            boundless=True, 
-                            fill_value=no_data_fill
-                            ).astype(np.float32)
+                            window=window,
+                            masked=True, 
+                            out_dtype=np.float32)
 
                     #band_array = band_array.astype(np.float32)
+
+                    print(f'\nShapee antes: {band_array.shape}')
 
                     # crops the imagery if dont want max_size
                     # max_size is intended for calculate global params
@@ -150,30 +149,38 @@ def getData(
                     if not max_size:
 
                         print(f'\r{print_getting_band} (croping image)\033[K', end="", flush=True)
-                        band_array = np.ascontiguousarray(array_tools.center_crop(band_array, size, size))
+                        band_array = np.ascontiguousarray(array_tools.center_crop(band_array, resolution, resolution))
+
+                    print(f'\nShape depois: {band_array.shape}')
                     
+                    time.sleep(60)
+                    exit()
+
                     print(f'\r{print_getting_band} (verifing data integrity)\033[K', end="", flush=True) 
 
                     # calculates the no_data values
-                    compromissed_integrity = validate.dataIntegrity(band_array, no_data=no_data_fill)
+                    total_pixels = band_array[0].size * band_array[1].size
+                    total_nodata = np.count_nonzero(band_array.mask)
+                    no_data_percent = total_nodata / total_pixels
 
                     # if data integrity is compromissed but under threshold
                     # interpolates the no_data
                     # if is bigger just skips
                     # if is to getAll, then just save corrupted imagery
-                    if (compromissed_integrity > 0.0) and not getAll:
+                    if (no_data_percent > 0.0) and not getAll:
 
-                        if compromissed_integrity < 0.005:
+                        if no_data_percent < 0.005:
                             print(f'\r{print_getting_band} (interpolating remaing invalid data)\033[K', end="", flush=True)
                             band_array = interpolate.fmm(image=band_array, grid=5, no_data=no_data_fill)
 
                         else:
-                            print(f'\nscene integrity compromissed in {compromissed_integrity}...')
+                            print(f'\nscene integrity compromissed in {no_data_percent}...')
                             print(f'skipping...\n')
 
                             raise ValueError(f'Corrupted data.')          
                         
                     print(f"\r{print_getting_band} (DONE)\033[K")
+
 
                     stacked_bands.append(band_array)
             

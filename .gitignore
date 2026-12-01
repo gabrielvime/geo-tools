@@ -25,6 +25,12 @@ tempCodeRunnerFile.py
 
 spyder-kernel.json
 
+### METADATAS
+
+*.npz
+*.csv
+*.xml
+
 # FOLDERS
 
 /processos_filtrados/
@@ -139,9 +145,3 @@ pip-selfcheck.json
 
 ### SHAPES ###
 *.zip
-
-
-
-### AUX ###
-
-*.xml

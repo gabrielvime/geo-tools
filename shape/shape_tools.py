@@ -83,7 +83,14 @@ def draw(image, shape, transform, crs="EPSG:4326"):
     return image
 
 
-def window(shape, src, max_size=True, size=config.RESOLUTION, min_max=False, crs="EPSG:4326"):
+def window(
+    shape, 
+    src, 
+    max_size=True, 
+    size=config.RESOLUTION, 
+    min_max=False, 
+    crs="EPSG:4326",
+    pixel_size : int = 1):
     '''
     Return bounding window fo given gdf shape
     if min_max, return minX, maX, minY, maxY
@@ -100,8 +107,6 @@ def window(shape, src, max_size=True, size=config.RESOLUTION, min_max=False, crs
     # centers
     cx = (minx + maxx) / 2
     cy = (miny + maxy) / 2
-
-    pixel_size = 1 if not hasattr(src, 'res') else src.res[0]
 
     if config.SQUARE:
 

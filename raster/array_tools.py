@@ -36,13 +36,6 @@ def center_crop(array:np.array, crop_height:int, crop_width:int) -> np.array:
     except Exception as e:
         print(e)
 
-import geopandas as gpd
-import numpy as np
-import rasterio
-from rasterio.windows import Window
-from shapely.geometry import box
-from shapely.ops import unary_union
-
 
 def _compute_axis_offsets(length: int, tile_size: int, step: int) -> list[int]:
     """Computes starting pixel indices along one axis, snapping the last tile to the edge."""

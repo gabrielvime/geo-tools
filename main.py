@@ -1,12 +1,24 @@
 #import stac, shape_tools, config, web_tiles
 import argparse
-import get_cbers_ms as cbers_imagery
+import cbers_example as cbers_imagery
+import rasterio
+import numpy as np
 
 def main(source, test=False):
 
     if test:
         print(f'\n TEST MODE \n')
         ##################################################################################
+
+        with rasterio.open("PA/CBERS/POSITIVE/850044-2014/cbers_850044-2014_2026-06-15_gram-schmidt_w-min-max_1-1.tiff") as source:
+            rgb_nir_imagery = source.read([1,2,3,5])
+
+        npz_file = np.load("normalization_bounds.npz")
+        p1 = npz_file["p1"]
+        p99 = npz_file["p99"]
+        print("Limites carregados (p1):", p1)
+        print("Limites carregados (p99):", p99)
+        print("Min/Max brutos da cena:", np.nanmin(rgb_nir_imagery, axis=(0, 1)), np.nanmax(rgb_nir_imagery, axis=(0, 1)))
         
             
         ##############################################################################
