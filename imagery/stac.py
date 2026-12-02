@@ -1,29 +1,32 @@
-from pathlib import Path
+from ast import Raise
 import rasterio
 from rasterio.features import rasterize
 from rasterio.enums import Resampling
 import numpy as np
-from shapely.geometry import box, shape
-import pandas as pd
+from shapely.geometry import shape
 import time
 import requests
+import geopandas as gpd
 
 import shape.shape_tools, config
 from raster import interpolate, validate, array_tools
-
+from type_aliases import ImageHW
 '''
 Get imagery from a shape with optional polygon border overlay
 '''
 
 def getData(
-        gdf, shapefile_name, 
-        source, timeframe=config.DATETIME, 
-        resolution=config.RESOLUTION, 
-        max_size=config.MAX_SIZE,
-        assets=[], 
-        verify=True, 
-        dec_read=1, 
-        getAll=True
+        gdf: gpd.GeoDataFrame, 
+        shapefile_name: str = None, 
+        source: str = None, 
+        timeframe: str = config.DATETIME, 
+        resolution: int = config.RESOLUTION, 
+        max_size: bool = config.MAX_SIZE,
+        assets: list[str] = [], 
+        verify: bool = True, 
+        dec_read: int = 1, 
+        getAll: bool = True,
+        scene_id: str = None
     ):
 
     print(f'loading polygon...')
@@ -38,10 +41,13 @@ def getData(
         try:
             if source =='cbers':
                 items = config.cbers(bbox=bbox, datetime=timeframe)
+                break
             elif source == 'sentinel2':
                 items = config.sentinel2(bbox=bbox, datetime=timeframe)
+                break
             elif source == 'landsat':
                 items = config.landsdat(bbox=bbox, datetime=timeframe)
+                break
         except Exception as e:
             print(f'Server error (attemp {attemp + 1}/5): {e}')
 
@@ -69,12 +75,21 @@ def getData(
 
     success = False
     print(f'total scenes received: {len(items)}')
-    print(f'processing fromm newest to oldest...')    
+    if scene_id is not None:
+        print(f"searching for {scene_id}...")
+    else:
+        print(f'processing fromm newest to oldest...')    
     items.sort(key=lambda x: x.datetime, reverse=True)
-
-    no_data_fill = -999
     
     for item in items:
+        if scene_id is not None:
+            if item.id != scene_id:
+                continue
+            elif item.id == scene_id:
+                print("SCENE FOUND.")
+            else:
+                print(f"SCENE {scene_id} NOT FOUND")
+                break
 
         stacked_bands = []
         
@@ -84,7 +99,7 @@ def getData(
         metadata = {
                     'DATE': item.datetime.date(), 
                     'NAME': f'{item.id}',
-                    'RESOLUTION': resolution
+                    'RESOLUTION': resolution,
                     }
 
         try:
@@ -97,71 +112,65 @@ def getData(
                 band_href = item.assets[band_key].href
 
                 response = requests.head(band_href, allow_redirects=True, timeout=10)
-                size = int(response.headers.get('Content-Length', 0))               
+                download_size = int(response.headers.get('Content-Length', 0))               
 
                 with rasterio.open(band_href) as scene_data:
                     
-                    if window is None:
-                        gdf = gdf.to_crs(scene_data.crs)
-                        scene_crs = scene_data.crs
-                        print(f'calculating scene bounds... ', end="", flush=True)
-                        
-                        window = shape.shape_tools.window(gdf, scene_data, max_size=max_size, size=resolution, crs='EPSG:4326', pixel_size=2)
-                        transform = rasterio.windows.transform(window, scene_data.transform)
-                        print(f' DONE')
-
-                    window = shape.shape_tools.window(gdf, scene_data, max_size=max_size, size=resolution, crs='EPSG:4326')
+                    gdf = gdf.to_crs(scene_data.crs)
+                    scene_crs = scene_data.crs
+                    print(f'calculating scene bounds... ', end="", flush=True)
+                    
+                    window = shape.shape_tools.window(gdf, scene_data, max_size=max_size, size=resolution, crs='EPSG:4326', pixel_size=2)
+                    transform = rasterio.windows.transform(window, scene_data.transform)
+                    print(f' DONE')
                     
                     # get band data
                     # generally comes as np.ndarray(nd.dtype(np.int16))
 
                     print_getting_band = f'getting band {band_key}... '
-                    print(f'\r{print_getting_band} (Size to download: {size / (1024**2):.2f} MB)\033[K', end="", flush=True)
+                    print(f'\r{print_getting_band} (Size to download: {download_size / (1024**2):.2f} MB)\033[K', end="", flush=True)
 
                     if dec_read > 1:
                         dec_height = int(window.height // dec_read) 
                         dec_width = int(window.width // dec_read)
 
-                        band_array = scene_data.read(
+                        band_array: ImageHW = scene_data.read(
                             1, 
                             window=window, 
-                            boundless=True, 
-                            fill_value=no_data_fill, 
                             out_shape=(dec_height, dec_width),
-                            resampling=Resampling.bilinear
-                            ).astype(np.float32)
+                            resampling=Resampling.bilinear,
+                            masked=True,
+                            out_dtype=np.float32,
+                            ).filled(np.nan)
                     else:
 
-
-                        band_array = scene_data.read(
+                        band_array: ImageHW = scene_data.read(
                             1, 
                             window=window,
                             masked=True, 
-                            out_dtype=np.float32)
-
-                    #band_array = band_array.astype(np.float32)
-
-                    print(f'\nShapee antes: {band_array.shape}')
+                            out_dtype=np.float32
+                            ).filled(np.nan)
 
                     # crops the imagery if dont want max_size
                     # max_size is intended for calculate global params
                     # or simply get thee whole imagery
                     if not max_size:
 
-                        print(f'\r{print_getting_band} (croping image)\033[K', end="", flush=True)
-                        band_array = np.ascontiguousarray(array_tools.center_crop(band_array, resolution, resolution))
+                        print(
+                            f'\r{print_getting_band} (croping image)\033[K', 
+                            end="", 
+                            flush=True)
+                        band_array = np.ascontiguousarray(array_tools.center_crop(band_array, resolution, resolution))               
 
-                    print(f'\nShape depois: {band_array.shape}')
-                    
-                    time.sleep(60)
-                    exit()
-
-                    print(f'\r{print_getting_band} (verifing data integrity)\033[K', end="", flush=True) 
+                    print(
+                        f'\r{print_getting_band} (verifing data integrity)\033[K', 
+                        end="", 
+                        flush=True) 
 
                     # calculates the no_data values
-                    total_pixels = band_array[0].size * band_array[1].size
-                    total_nodata = np.count_nonzero(band_array.mask)
-                    no_data_percent = total_nodata / total_pixels
+                    total_pixels: int = int(band_array.size)
+                    total_nodata:int = int(np.isnan(band_array).sum())
+                    no_data_percent: float = total_nodata / total_pixels
 
                     # if data integrity is compromissed but under threshold
                     # interpolates the no_data
@@ -171,7 +180,7 @@ def getData(
 
                         if no_data_percent < 0.005:
                             print(f'\r{print_getting_band} (interpolating remaing invalid data)\033[K', end="", flush=True)
-                            band_array = interpolate.fmm(image=band_array, grid=5, no_data=no_data_fill)
+                            band_array = interpolate.fmm(image=band_array, grid=5, no_data=np.nan)
 
                         else:
                             print(f'\nscene integrity compromissed in {no_data_percent}...')

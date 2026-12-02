@@ -1,12 +1,12 @@
 import config
 from shape import shape_tools
-from raster import indexes, pansharpening, normalize, array_tools
+from raster import pansharpening, normalize, array_tools
 from imagery import stac
+from type_aliases import ImageCHW, ImageHW, ImageHWC, ImageT
 
 import os
 import gc
 import geopandas as gpd
-import numpy as np
 from pathlib import Path
 import rasterio
 import csv
@@ -14,8 +14,8 @@ import time
 
 def main(fusion:str='gram-schmidt', normalization='rs_10bit'):
 
-    source = 'cbers'
-    shapes_list = os.listdir(config.SHAPE_PATH)
+    source: str = 'cbers'
+    shapes_list: list[str] = os.listdir(config.SHAPE_PATH)
     
     if len(shapes_list) == 0:
         print("No files in 'shapefiles' directory.")
@@ -90,9 +90,9 @@ def main(fusion:str='gram-schmidt', normalization='rs_10bit'):
             #     print(f"Process already downloaded.\nSkipping...")
             #     continue
 
-            if processo != '850082/2013':
-                print('(SKIP)')
-                continue
+            # if processo != '850082/2013':
+            #     print('(SKIP)')
+            #     continue
 
             time.sleep(5)
             polygon = row['geometry'].envelope
@@ -107,31 +107,41 @@ def main(fusion:str='gram-schmidt', normalization='rs_10bit'):
             
             data_frame = gpd.GeoDataFrame(geometry=[polygon], crs=gdf.crs)
 
+
+            spatial_resolution = 2
+            gdf_area:float = data_frame.to_crs("EPSG:10857").area[0] / 10000
+            target_area:float = ( (config.RESOLUTION * spatial_resolution)  ** 2 ) / 10000
+
+            if gdf_area < target_area:
+                max_size = False
+            else:
+                max_size = True
+
             # %% MS_IMAGERY
 
             try:
                 # gets global imagery
                 print(f'\ngetting global imagery:\n')
-                global_imagery, _, metadatas = stac.getData(
+                global_imagery, ms_meta, metadatas = stac.getData(
                         gdf=data_frame   , 
                         shapefile_name="global", 
                         source='cbers', 
                         timeframe=config.DATETIME, 
                         resolution=int(config.RESOLUTION // 4),
-                        max_size=False, 
+                        max_size=max_size, 
                         assets=['BAND3', 'BAND2', 'BAND1', 'BAND4'], 
                         verify=False, 
                         dec_read=1, 
-                        getAll=False
+                        getAll=False,
+                        scene_id=None
                         )
             except Exception as e:
                 print(e)
                 print("Skipping...")
+
                 continue
             
             print(f'\ngetting PAN:\n')
-
-            exit()
 
             target_date = str(metadatas['DATE'])
             csv_metadata['DATA'] = target_date
@@ -145,11 +155,12 @@ def main(fusion:str='gram-schmidt', normalization='rs_10bit'):
                         source='cbers', 
                         timeframe=target_date, 
                         resolution=config.RESOLUTION, 
-                        max_size=True,
+                        max_size=max_size,
                         assets=['BAND0'], 
                         verify=False, 
                         dec_read=1, 
-                        getAll=False
+                        getAll=False,
+                        scene_id=metadatas['NAME']
                         )
             except Exception as e:
                 print(e)
@@ -158,6 +169,9 @@ def main(fusion:str='gram-schmidt', normalization='rs_10bit'):
             # makes global pan 2D
             global_pan = global_pan[:, :, 0,]
 
+            print(f'ms shape: {global_imagery.shape}')
+            print(f"pan shape: {global_pan.shape}")
+            
             print(f'pansharpeenning...')
             
             # %% pansharpening
@@ -175,7 +189,7 @@ def main(fusion:str='gram-schmidt', normalization='rs_10bit'):
             print(f'normalizing...')
 
             if normalization == "w-min-max":
-                global_fus_norm = normalize.winsorization_min_max(band=global_fused, values=normalization_values)
+                global_fus_norm = normalize.winsorization_min_max(band=global_fused, values=False)
             
             elif normalization ==  "rs_10bit":
                 global_fus_norm = normalize.rad_scaling_10bit(image=global_fused, clip_physical=True)
@@ -204,25 +218,18 @@ def main(fusion:str='gram-schmidt', normalization='rs_10bit'):
             del global_fused
             del metadatas
             del temp_pan_meta
-            # del ndvi
-            # del ndwi
             gc.collect()
 
             print(f'')
 
             # %% DIVIDE GLOBAL
 
-            spatial_resolution = 2
-
-            gdf_area:float = data_frame.to_crs("EPSG:10857").area[0] / 10000
-            target_area:float = ( (config.RESOLUTION * spatial_resolution)  ** 2 ) / 10000
-
             print(f'scene area: {gdf_area}')
             print(f'target area: {target_area}')
 
             if gdf_area > target_area:
                 print(f' dividing global imagery...')
-                tiles = array_tools.divide(
+                tiles:list[[tuple[ImageHWC, rasterio.Affine]]] = array_tools.divide(
                     image=global_fus_norm,
                     shape_file=data_frame,
                     transform=g_f_n_meta['transform'],
@@ -232,11 +239,11 @@ def main(fusion:str='gram-schmidt', normalization='rs_10bit'):
                     spatial_resolution=spatial_resolution
                     )
             else:
-                tiles = [global_fus_norm]
+                tiles:list[ImageHWC] = [global_fus_norm]
         
             # %% CREATE DIRECTORIES
 
-            total_parts = len(tiles)
+            total_parts: int = len(tiles)
             print(f'total parts: {total_parts}')
             scene_dir = Path(save_dir + '/UNCLASSIFIED/' + '/' + processo.replace('/', '-'))
             scene_dir.mkdir(parents=True, exist_ok=True)
@@ -247,12 +254,12 @@ def main(fusion:str='gram-schmidt', normalization='rs_10bit'):
 
                 print(f'\n STARTING FOR {idx + 1} OF {total_parts}\n')
 
-                part = f'{idx + 1}-{total_parts}'
+                part: str = f'{idx + 1}-{total_parts}'
                 csv_metadata['PARTE'] = part
 
-                if total_parts == 1:
-                    tile = tile_tuple
-                else:
+                if isinstance(tile_tuple, tuple):
+                    tile: ImageHWC
+                    transform: rasterio.Affine
                     tile, transform = tile_tuple
                     
                     g_f_n_meta.update({
@@ -260,8 +267,10 @@ def main(fusion:str='gram-schmidt', normalization='rs_10bit'):
                         "width": tile.shape[1],
                         "transform": transform
                     })
+                else:
+                    tile: ImageHWC = tile_tuple
                   
-                fused_name = f'{source}_{processo.replace('/', '-')}_{str(csv_metadata['DATA'])}_{fusion}_{normalization}_{idx + 1}-{total_parts}.tiff'
+                fused_name: str = f'{source}_{processo.replace('/', '-')}_{str(csv_metadata['DATA'])}_{fusion}_{normalization}_{idx + 1}-{total_parts}.tiff'
                 csv_metadata['NOME'] = fused_name
 
                 print(f'\n saving geotiff as {fused_name}\n')
@@ -290,7 +299,6 @@ def main(fusion:str='gram-schmidt', normalization='rs_10bit'):
                     csv_writer.writerow(csv_metadata)
                 print(f'saved part {part}')
 
-                exit()
                 print()
 
 

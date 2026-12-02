@@ -1,6 +1,8 @@
 import numpy as np
 from scipy.ndimage import zoom
 import cv2
+import rasterio
+from rasterio.warp import Resampling, reproject
 
 from type_aliases import ImageHW, ImageCHW, ImageHWC, ImageT,GSParams
 
@@ -90,11 +92,6 @@ def nndiffuse(ms_img, pan_img, ratio, sigma_intensity=15.0, sigma_spatial=None):
         fused_img[..., b] = fused_base[..., b] + pan_diff
         
     return np.clip(fused_img, 0, np.max(ms_img))
-
-
-
-import numpy as np
-import cv2
 
 def gsa(
     pan: np.ndarray[tuple[int, int], np.dtype[np.float32]], 

@@ -27,7 +27,10 @@ def main(source, test=False):
 
     #### BUILDING MINING DATASET FOR CBERS, SENTINEL AND LANDSAT ####
 
-    cbers_imagery.main(fusion='gram-schmidt')
+    # FUSIONS
+    #   'gsa':
+    #   'gram-schmidt'
+    cbers_imagery.main(fusion='gram-schmidt', normalization='rs_10bit')
 
     # list shapes
     
