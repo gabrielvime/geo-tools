@@ -3,6 +3,7 @@ from scipy.ndimage import zoom
 import cv2
 import rasterio
 from rasterio.warp import Resampling, reproject
+from pathlib import Path
 
 from type_aliases import ImageHW, ImageCHW, ImageHWC, ImageT,GSParams
 
@@ -92,6 +93,7 @@ def nndiffuse(ms_img, pan_img, ratio, sigma_intensity=15.0, sigma_spatial=None):
         fused_img[..., b] = fused_base[..., b] + pan_diff
         
     return np.clip(fused_img, 0, np.max(ms_img))
+
 
 def gsa(
     pan: np.ndarray[tuple[int, int], np.dtype[np.float32]], 
@@ -205,7 +207,6 @@ def gsa(
     ms_sharpened = ms_sharpened_flat.reshape(H, W, num_bands)
 
     return ms_sharpened, param
-
 
 
 def gram_schmidt(
@@ -339,9 +340,6 @@ def gram_schmidt(
         np.clip(sharpened_flat, clip_range[0], clip_range[1], out=sharpened_flat)
 
     return sharpened_flat.reshape(height, width, num_bands)
-
-from pathlib import Path
-import numpy as np
 
 
 def save_gs_params(

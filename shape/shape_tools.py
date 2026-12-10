@@ -118,7 +118,7 @@ def window(
         if max_size:
             side = max(width, height) * config.EXPAND_FACTOR
         else:
-            side = size * effective_pixel_size * config.EXPAND_FACTOR
+            side = size * effective_pixel_size
 
         exp_minx = cx - (side / 2.0)
         exp_maxx = cx + (side / 2.0)
@@ -161,6 +161,7 @@ def window(
         width=max(1, round(raw_win.width)),
         height=max(1, round(raw_win.height)),
     )
+
 
 def divide(
     shape_file : gpd.GeoDataFrame,

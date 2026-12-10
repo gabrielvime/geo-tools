@@ -65,7 +65,7 @@ def main(fusion:str='gram-schmidt', normalization='rs_10bit'):
     
     obtained_processes = set(obtained_processes)
 
-    #print(f'Already obtained processes: {len(obtained_processes)}')
+    print(f'Already obtained processes: {len(obtained_processes)}\n')
 
     # %% START
     for file in shapes_list:
@@ -86,15 +86,10 @@ def main(fusion:str='gram-schmidt', normalization='rs_10bit'):
             print(f'\n  process {idx + 1}/{total_process}')
             print(f'\n  {idx} - id: {row['id']} - processo: {processo} \n')
 
-            # if processo in obtained_processes:
-            #     print(f"Process already downloaded.\nSkipping...")
-            #     continue
+            if processo in obtained_processes:
+                print(f"Process already downloaded.\nSkipping...")
+                continue
 
-            # if processo != '850082/2013':
-            #     print('(SKIP)')
-            #     continue
-
-            time.sleep(5)
             polygon = row['geometry'].envelope
 
             csv_metadata['ID'] = row['id'] 
@@ -133,12 +128,12 @@ def main(fusion:str='gram-schmidt', normalization='rs_10bit'):
                         verify=False, 
                         dec_read=1, 
                         getAll=False,
-                        scene_id=None
+                        scene_id=None,
+                        pixel_size=8
                         )
             except Exception as e:
                 print(e)
                 print("Skipping...")
-
                 continue
             
             print(f'\ngetting PAN:\n')
@@ -160,7 +155,8 @@ def main(fusion:str='gram-schmidt', normalization='rs_10bit'):
                         verify=False, 
                         dec_read=1, 
                         getAll=False,
-                        scene_id=metadatas['NAME']
+                        scene_id=metadatas['ID'],
+                        pixel_size=2
                         )
             except Exception as e:
                 print(e)
@@ -169,8 +165,13 @@ def main(fusion:str='gram-schmidt', normalization='rs_10bit'):
             # makes global pan 2D
             global_pan = global_pan[:, :, 0,]
 
-            print(f'ms shape: {global_imagery.shape}')
-            print(f"pan shape: {global_pan.shape}")
+            # t_ms, t_pan = ms_meta['transform'], temp_pan_meta['transform']
+            # if abs(t_ms.c - t_pan.c) > 8 or abs(t_ms.f - t_pan.f) > 8:   # tolerância: 1 pixel da MS
+            #     print('MS/PAN windows misaligned. Skipping...')
+            #     exit()
+            #     continue
+            # else:
+            #     print('MS/PAN windows aligned.')
             
             print(f'pansharpeenning...')
             
@@ -197,7 +198,7 @@ def main(fusion:str='gram-schmidt', normalization='rs_10bit'):
             csv_metadata['NORMALIZACAO'] = normalization       
             
             # %% SAVE METADATAS
-            cbers_assets = ['RED', 'GREEN', 'BLUE', 'NIR']
+            cbers_assets: list[str] = ['RED', 'GREEN', 'BLUE', 'NIR']
             csv_metadata['ASSETS'] = cbers_assets
 
             # save metadata
@@ -208,7 +209,6 @@ def main(fusion:str='gram-schmidt', normalization='rs_10bit'):
                 'height': global_fus_norm.shape[0],
                 'width': global_fus_norm.shape[1]
             })
-
 
             print(f'cleaning residual memory...')
 
@@ -272,6 +272,7 @@ def main(fusion:str='gram-schmidt', normalization='rs_10bit'):
                   
                 fused_name: str = f'{source}_{processo.replace('/', '-')}_{str(csv_metadata['DATA'])}_{fusion}_{normalization}_{idx + 1}-{total_parts}.tiff'
                 csv_metadata['NOME'] = fused_name
+                csv_metadata['TAMANHO'] = tile.shape[0]
 
                 print(f'\n saving geotiff as {fused_name}\n')
                 # SAVE GEOTIFF FILE
@@ -301,7 +302,7 @@ def main(fusion:str='gram-schmidt', normalization='rs_10bit'):
 
                 print()
 
-
-            csv_metadata['PROCESSO'] = processo
+                csv_metadata['PROCESSO'] = processo
+                
             print('DONE')
             print("\n---------------------------------------------------------------_\n")

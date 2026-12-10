@@ -1,6 +1,7 @@
 #import stac, shape_tools, config, web_tiles
 import argparse
 import cbers_example as cbers_imagery
+import sentinel2_example as sentinel_imagery
 import rasterio
 import numpy as np
 
@@ -30,7 +31,10 @@ def main(source, test=False):
     # FUSIONS
     #   'gsa':
     #   'gram-schmidt'
-    cbers_imagery.main(fusion='gram-schmidt', normalization='rs_10bit')
+    if source == 'cbers':
+        cbers_imagery.main(fusion='gram-schmidt', normalization='rs_10bit')
+    elif source == 'sentinel-2':
+        sentinel_imagery.main(source=source)
 
     # list shapes
     
@@ -43,7 +47,7 @@ if __name__ == "__main__":
     
     parser = argparse.ArgumentParser(description='get sattellite imagery from desired source')
 
-    parser.add_argument('--source', type=str, required=True, help='cbers, google, sentinel2...')
+    parser.add_argument('--source', type=str, required=True, help='cbers, google, sentinel-2...')
     parser.add_argument('--test', type=bool, required=False, help='test mode')
 
     args = parser.parse_args()

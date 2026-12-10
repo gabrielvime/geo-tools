@@ -32,10 +32,7 @@ def winsorization_min_max(
     rescaled_band = (clipped_band - low) / denom
 
     return rescaled_band.astype(np.float32)
-
-
-import numpy as np
-
+    
 
 def rad_scaling_10bit(image: ImageT, clip_physical: bool = True) -> ImageT:
     """Normalizes CBERS-4A WPM imagery (10-bit quantization) to [0.0, 1.0].
@@ -60,3 +57,29 @@ def rad_scaling_10bit(image: ImageT, clip_physical: bool = True) -> ImageT:
         scaled = np.clip(scaled, 0.0, 1.0)
 
     return scaled  # type: ignore[return-value]
+
+def rad_scaling_sentinel2_c1(image: ImageT, clip_physical: bool = True) -> ImageT:
+    """Normalizes Sentinel-2 Collection 1 L2A imagery to physical reflectance [0.0, 1.0].
+
+    Applies the ESA Collection 1 radiometric scale (0.0001) and offset (-0.1,
+    equivalent to BOA_ADD_OFFSET = -1000), aligning Sentinel-2 surface reflectance
+    with the [0.0, 1.0] domain used by CBERS-4A and Landsat 9.
+
+    Args:
+        image: Input 3D array (HWC or CHW) with raw uint16/float32 DN values.
+        clip_physical: If True, clips negative atmospheric over-corrections
+            and saturated pixels to [0.0, 1.0]. Defaults to True.
+
+    Returns:
+        Normalized float32 array preserving the input layout (`ImageT`).
+    """
+    raw = image.astype(np.float32)
+
+    # Na Collection 1 L2A, DN == 0 é NoData; refletância 0% real corresponde a DN == 1000
+    valid_mask = np.isfinite(raw) & (raw > 0.0)
+    scaled = np.where(valid_mask, (raw - 1000.0) * 0.0001, 0.0)
+
+    if clip_physical:
+        scaled = np.clip(scaled, 0.0, 1.0)
+
+    return scaled.astype(np.float32)  # type: ignore[return-value]

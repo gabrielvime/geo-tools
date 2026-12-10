@@ -7,6 +7,8 @@ from shapely.geometry import shape
 import time
 import requests
 import geopandas as gpd
+from rasterio.windows import Window
+import traceback
 
 import shape.shape_tools, config
 from raster import interpolate, validate, array_tools
@@ -26,7 +28,8 @@ def getData(
         verify: bool = True, 
         dec_read: int = 1, 
         getAll: bool = True,
-        scene_id: str = None
+        scene_id: str = None,
+        pixel_size: int = 1
     ):
 
     print(f'loading polygon...')
@@ -42,7 +45,7 @@ def getData(
             if source =='cbers':
                 items = config.cbers(bbox=bbox, datetime=timeframe)
                 break
-            elif source == 'sentinel2':
+            elif source == 'sentinel-2':
                 items = config.sentinel2(bbox=bbox, datetime=timeframe)
                 break
             elif source == 'landsat':
@@ -92,13 +95,13 @@ def getData(
                 break
 
         stacked_bands = []
-        
         window = None
+        transform_cropped: bool = False
 
         print(f'working in {item.datetime.date()}:\n')
         metadata = {
                     'DATE': item.datetime.date(), 
-                    'NAME': f'{item.id}',
+                    'ID': f'{item.id}',
                     'RESOLUTION': resolution,
                     }
 
@@ -118,16 +121,16 @@ def getData(
                     
                     gdf = gdf.to_crs(scene_data.crs)
                     scene_crs = scene_data.crs
-                    print(f'calculating scene bounds... ', end="", flush=True)
+                    print_getting_band = f'getting band {band_key}... '
+                    print(f'{print_getting_band} (calculating scene bounds...)\033[K', end="", flush=True)
                     
-                    window = shape.shape_tools.window(gdf, scene_data, max_size=max_size, size=resolution, crs='EPSG:4326', pixel_size=2)
+                    window = shape.shape_tools.window(gdf, scene_data, max_size=max_size, size=resolution, crs='EPSG:4326')
                     transform = rasterio.windows.transform(window, scene_data.transform)
-                    print(f' DONE')
+                    print(f'{print_getting_band} (DONE...)\033[K', end="", flush=True)
                     
                     # get band data
                     # generally comes as np.ndarray(nd.dtype(np.int16))
 
-                    print_getting_band = f'getting band {band_key}... '
                     print(f'\r{print_getting_band} (Size to download: {download_size / (1024**2):.2f} MB)\033[K', end="", flush=True)
 
                     if dec_read > 1:
@@ -160,7 +163,16 @@ def getData(
                             f'\r{print_getting_band} (croping image)\033[K', 
                             end="", 
                             flush=True)
+
+                        off_y: int = max(0, (band_array.shape[0] - resolution) // 2)
+                        off_x: int = max(0, (band_array.shape[1] - resolution) // 2)
                         band_array = np.ascontiguousarray(array_tools.center_crop(band_array, resolution, resolution))               
+
+                        if not transform_cropped and (off_x > 0 or off_y > 0):
+                            transform = rasterio.windows.transform(
+                                Window(off_x, off_y, resolution, resolution), transform
+                            )
+                            transform_cropped = True
 
                     print(
                         f'\r{print_getting_band} (verifing data integrity)\033[K', 
@@ -253,6 +265,7 @@ def getData(
                 
         except Exception as e:
             print(f"failed in {item.id}: {e}\n")
+            traceback.print_exc()
             continue
 
     if not success:
