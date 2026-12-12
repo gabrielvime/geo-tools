@@ -27,6 +27,7 @@ def main(source: str = 'sentinel-2'):
         print(f'\n  {len(shapes_list)} FILES FOUND.\n')
 
     save_dir = './PA/SENTINEL-2'
+    os.makedirs(save_dir, exist_ok=True)
 
     csv_metadata = {
                 'NOME': None,
@@ -95,6 +96,7 @@ def main(source: str = 'sentinel-2'):
             polygon = row['geometry'].envelope
 
             csv_metadata['ID'] = row['id'] 
+            csv_metadata['PROCESSO'] = processo
             csv_metadata['FASE'] = row['fase'] 
             csv_metadata['SUBSTANCIA'] = row['substancia']
             csv_metadata['UF'] = row['uf'] 
@@ -104,7 +106,7 @@ def main(source: str = 'sentinel-2'):
             
             data_frame = gpd.GeoDataFrame(geometry=[polygon], crs=gdf.crs)
 
-            spatial_resolution = 2
+            spatial_resolution = 10
             gdf_area:float = data_frame.to_crs("EPSG:10857").area[0] / 10000
             target_area:float = ( (config.RESOLUTION * spatial_resolution)  ** 2 ) / 10000
 
@@ -138,23 +140,26 @@ def main(source: str = 'sentinel-2'):
                 print("Skipping...")
                 continue
 
+            target_date = str(metadatas['DATE'])
+            target_scene_id = metadatas['ID']
+
             print("\ngetting global 20m imagery...")
             try:
                 # gets global 20m imagery
                 print(f'\ngetting global imagery:\n')
-                global_20m, meta_20m, metadatas = stac.getData(
+                global_20m, meta_20m, _ = stac.getData(
                         gdf=data_frame   , 
                         shapefile_name="20m_bands", 
                         source=source, 
-                        timeframe=config.DATETIME, 
+                        timeframe=target_date, 
                         resolution=int(config.RESOLUTION // 2),
                         max_size=max_size, 
                         assets=['swir16', 'swir22'], 
                         verify=False, 
                         dec_read=1, 
                         getAll=False,
-                        scene_id=None,
-                        pixel_size=10
+                        scene_id=target_scene_id,
+                        pixel_size=20
                         )
             except Exception as e:
                 print(e)
@@ -162,7 +167,7 @@ def main(source: str = 'sentinel-2'):
                 continue
             
             csv_metadata['ASSETS'] = ['red', 'green', 'blue', 'nir', 'swir16', 'swir22']
-            csv_metadata['DATA'] = str(metadatas['DATE'])
+            csv_metadata['DATA'] = target_date
             
             h_10, w_10 = global_10m.shape[:2]
             global_20m_up = np.empty((h_10, w_10, global_20m.shape[2]), dtype=np.float32)
@@ -276,7 +281,7 @@ def main(source: str = 'sentinel-2'):
                     csv_writer.writerow(csv_metadata)
                 print(f'saved part {part}')
                 print()
-                csv_metadata['PROCESSO'] = processo
 
+            obtained_processes.add(processo)
             print('DONE')
             print("\n---------------------------------------------------------------_\n")

@@ -1,4 +1,3 @@
-from ast import Raise
 import rasterio
 from rasterio.features import rasterize
 from rasterio.enums import Resampling
@@ -29,7 +28,7 @@ def getData(
         dec_read: int = 1, 
         getAll: bool = True,
         scene_id: str = None,
-        pixel_size: int = 1
+        pixel_size: float | None = None
     ):
 
     print(f'loading polygon...')
@@ -40,25 +39,29 @@ def getData(
     print(f'connecting to source...')
 
 
-    for attemp in range(5):
+    items = []
+    for attempt in range(5):
         try:
-            if source =='cbers':
+            if source == 'cbers':
                 items = config.cbers(bbox=bbox, datetime=timeframe)
                 break
             elif source == 'sentinel-2':
                 items = config.sentinel2(bbox=bbox, datetime=timeframe)
                 break
             elif source == 'landsat':
-                items = config.landsdat(bbox=bbox, datetime=timeframe)
+                items = config.landsat(bbox=bbox, datetime=timeframe)
                 break
+            else:
+                raise ValueError(f"Unknown STAC source: '{source}'")
+        except ValueError:
+            raise
         except Exception as e:
-            print(f'Server error (attemp {attemp + 1}/5): {e}')
+            print(f'Server error (attempt {attempt + 1}/5): {e}')
 
-            if attemp < 10:
+            if attempt < 4:
                 for i in range(60, 0, -1):
                     print(f'Waiting {i} seconds to try again...', end='\r', flush=True)
                     time.sleep(1)
-                    continue
             else:
                 raise
         
@@ -77,6 +80,7 @@ def getData(
     #print(f'\n max size = {max_size}')
 
     success = False
+    results = []
     print(f'total scenes received: {len(items)}')
     if scene_id is not None:
         print(f"searching for {scene_id}...")
@@ -88,15 +92,10 @@ def getData(
         if scene_id is not None:
             if item.id != scene_id:
                 continue
-            elif item.id == scene_id:
-                print("SCENE FOUND.")
-            else:
-                print(f"SCENE {scene_id} NOT FOUND")
-                break
+            print("SCENE FOUND.")
 
         stacked_bands = []
         window = None
-        transform_cropped: bool = False
 
         print(f'working in {item.datetime.date()}:\n')
         metadata = {
@@ -124,7 +123,14 @@ def getData(
                     print_getting_band = f'getting band {band_key}... '
                     print(f'{print_getting_band} (calculating scene bounds...)\033[K', end="", flush=True)
                     
-                    window = shape.shape_tools.window(gdf, scene_data, max_size=max_size, size=resolution, crs='EPSG:4326')
+                    window = shape.shape_tools.window(
+                        gdf,
+                        scene_data,
+                        max_size=max_size,
+                        size=resolution,
+                        crs='EPSG:4326',
+                        pixel_size=pixel_size,
+                    )
                     transform = rasterio.windows.transform(window, scene_data.transform)
                     print(f'{print_getting_band} (DONE...)\033[K', end="", flush=True)
                     
@@ -168,11 +174,10 @@ def getData(
                         off_x: int = max(0, (band_array.shape[1] - resolution) // 2)
                         band_array = np.ascontiguousarray(array_tools.center_crop(band_array, resolution, resolution))               
 
-                        if not transform_cropped and (off_x > 0 or off_y > 0):
+                        if off_x > 0 or off_y > 0:
                             transform = rasterio.windows.transform(
                                 Window(off_x, off_y, resolution, resolution), transform
                             )
-                            transform_cropped = True
 
                     print(
                         f'\r{print_getting_band} (verifing data integrity)\033[K', 
@@ -253,13 +258,12 @@ def getData(
                 
             # file saving
             print(f'saving data...')
-            return (image, out_meta, metadata)
-
             success = True
 
+            if not getAll:
+                return (image, out_meta, metadata)
 
-            if success and getAll == False:
-                break
+            results.append((image, out_meta, metadata))
             print()
         
                 
@@ -270,3 +274,5 @@ def getData(
 
     if not success:
         raise ValueError("error: no scene found")
+
+    return results

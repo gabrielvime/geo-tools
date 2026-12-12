@@ -59,7 +59,7 @@ def sentinel2(bbox, datetime=DATETIME):
     return list(search.items())
 
 
-def landsdat(bbox, datetime=DATETIME):
+def landsat(bbox, datetime=DATETIME):
 
     catalog = Client.open("https://data.inpe.br/bdc/stac/v1")  
 

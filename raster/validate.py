@@ -4,79 +4,69 @@ import numpy as np
 Validations of data integrity
 '''
 
-def cloud_filter(image, cloud_threshold=0.10, shadow_threshold=0.30):
 
+def _to_brightness(image: np.ndarray) -> np.ndarray:
+    """Computes 2D per-pixel mean brightness supporting 2D, CHW, and HWC arrays."""
+    img_float = image.astype(np.float64, copy=False)
+    if img_float.ndim == 2:
+        return img_float
+    if img_float.ndim != 3:
+        raise ValueError(f"Expected 2D or 3D image, got shape {image.shape}.")
+
+    is_chw = img_float.shape[0] < img_float.shape[1] and img_float.shape[0] < img_float.shape[2]
+    channel_axis = 0 if is_chw else 2
+    return np.nanmean(img_float, axis=channel_axis)
+
+
+def cloud_filter(
+    image,
+    cloud_threshold=0.10,
+    shadow_threshold=0.30,
+    bright_max=200.0,
+    bright_min=10.0,
+):
     '''
     Calculates cloud and shadow percentages
     Validates if pass by thresholds
     '''
-    
-    # float to avoid caculus(ingles ruim) error
-    img_float = image.astype(float)
-    total_pixel = img_float[0].size
-    
-    # rgb mean to get bright
-    bright = np.mean(img_float, axis=0)
+    bright = _to_brightness(image)
+    total_pixel = bright.size
 
-    # calculates brightness        
-    px_cloud = np.count_nonzero(bright > 200) 
-    px_shadow = np.count_nonzero(bright < 10) 
-    
-    # percentage
-    cloud_pct = (px_cloud / total_pixel)
-    shadow_pct = (px_shadow / total_pixel)
-    
-    # cloud and shadow filter
+    px_cloud = np.count_nonzero(bright > bright_max)
+    px_shadow = np.count_nonzero(bright < bright_min)
+
+    cloud_pct = px_cloud / total_pixel
+    shadow_pct = px_shadow / total_pixel
+
     if cloud_pct > cloud_threshold or shadow_pct > shadow_threshold:
-        print(f'cloud: {cloud_pct} / shadow: {shadow_pct}')        
+        print(f'cloud: {cloud_pct} / shadow: {shadow_pct}')
         return False
-    else:
-        return True
+    return True
 
-   
+
 def contrast_filter(image, threshold=0.1):
-    
-    # float to avoid caculus(ingles ruim) error
-    img_float = image.astype(float)
-    
-    # rgb mean to get bright
-    bright = np.mean(img_float, axis=0)
+    bright = _to_brightness(image)
 
-    # contrast filter
-    contrast = np.std(bright)/100
-    #print(f'contrsta: {contrast}')
-    
+    contrast = np.nanstd(bright) / 100
+
     if contrast < threshold:
         print(f'contrast: {contrast}')
         return False
-    else:
-        return True
+    return True
 
 
 def sharpness_filter(image, threshold=0.1):
+    bright = _to_brightness(image)
 
-    # float to avoid caculus(ingles ruim) error
-    img_float = image.astype(float)
-    
-    # rgb mean to get bright
-    bright = np.mean(img_float, axis=0)
-
-    # gradient filter
     gy, gx = np.gradient(bright)
-    
-    # border magnitude
     gnorm = np.sqrt(gx**2 + gy**2)
-    
-    # border variance
-    sharpness = np.var(gnorm)/100
-    #print(f'sharpness: {sharpness}')
-    
+
+    sharpness = np.nanvar(gnorm) / 100
+
     if sharpness < threshold:
         print(f'sharpness: {sharpness}')
         return False
-    
-    else:
-        return True
+    return True
 
 
 def dataIntegrity(image, no_data=0):
@@ -84,9 +74,13 @@ def dataIntegrity(image, no_data=0):
     Verify data integrity
     Images with no data
     '''
+    total_pixels = image.size
+    if total_pixels == 0:
+        return 0.0
 
-    total_pixels = image[0].size * image[1].size
-    empty_pixels = np.count_nonzero(image == no_data)
-    percentage = empty_pixels / total_pixels
-    
-    return percentage
+    if isinstance(no_data, float) and np.isnan(no_data):
+        empty_pixels = int(np.isnan(image).sum())
+    else:
+        empty_pixels = int(np.count_nonzero(image == no_data))
+
+    return empty_pixels / total_pixels

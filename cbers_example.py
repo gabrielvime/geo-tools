@@ -25,6 +25,7 @@ def main(fusion:str='gram-schmidt', normalization='rs_10bit'):
         print(f'\n  {len(shapes_list)} FILES FOUND.\n')
 
     save_dir = './PA/CBERS'
+    os.makedirs(save_dir, exist_ok=True)
 
     csv_metadata = {
                 'NOME': None,
@@ -93,6 +94,7 @@ def main(fusion:str='gram-schmidt', normalization='rs_10bit'):
             polygon = row['geometry'].envelope
 
             csv_metadata['ID'] = row['id'] 
+            csv_metadata['PROCESSO'] = processo
             csv_metadata['FASE'] = row['fase'] 
             csv_metadata['SUBSTANCIA'] = row['substancia']
             csv_metadata['UF'] = row['uf'] 
@@ -302,7 +304,6 @@ def main(fusion:str='gram-schmidt', normalization='rs_10bit'):
 
                 print()
 
-                csv_metadata['PROCESSO'] = processo
-                
+            obtained_processes.add(processo)
             print('DONE')
             print("\n---------------------------------------------------------------_\n")

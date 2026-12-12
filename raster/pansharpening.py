@@ -375,3 +375,287 @@ def load_gs_params(filepath: str | Path) -> GSParams:
             float(data["pan_std"]),
             float(data["sim_std"]),
         )
+
+
+def gram_schmidt_float64(
+    pan: np.ndarray,
+    ms: np.ndarray,
+    valid_mask: np.ndarray | None = None,
+    weights: np.ndarray | None = None,
+    clip_range: tuple[float, float] | None = None,
+) -> tuple[np.ndarray, dict[str, object]]:
+    """Classical Gram-Schmidt (Mode 1) pan-sharpening in float64 excluding invalid pixels.
+
+    Follows the AmazonMining-CrossSensor pilot specification (§7.2–§7.4):
+      - Simulated PAN: ``Ps = sum_b w_b * M_b`` (uniform ``1 / C`` by default).
+      - All statistics computed strictly over valid pixels ``K`` in float64 with ``ddof=0``.
+      - Rejects degenerate PAN or simulated PAN (``sigma <= 1e-8 * max(1, max_abs)``)
+        with ``ValueError("GS_DEGENERATE_PAN: ...")``.
+      - Computes lower-triangular 5x5 ``phi`` matrix (diagonal and upper strictly zero),
+        substitutes only ``G0`` with histogram-matched ``Pa - mu_s``, and reconstructs.
+      - Validates both identity reconstruction (without replacing ``G0``) and equivalence
+        to the gain formulation ``F_b = M_b + cov(M_b, Ps)/var(Ps) * (Pa - Ps)`` within
+        ``1e-8 * max(1, max_abs_input)``.
+      - Invalid pixels are preserved as ``np.nan`` in the returned float64 array.
+
+    Args:
+        pan: High-resolution panchromatic array of shape ``(H, W)``.
+        ms: Multispectral array of shape ``(h, w, C)`` aligned to ``pan`` (or upsampled
+            via bicubic interpolation if shapes differ).
+        valid_mask: Optional boolean mask of shape ``(H, W)`` where True marks valid
+            pixels ``K`` included in statistics.
+        weights: Optional 1D spectral weights of shape ``(C,)`` summing to 1.0.
+        clip_range: Optional ``(min_val, max_val)`` tuple to clip output values.
+
+    Returns:
+        Tuple ``(fused_hwc_float64, stats_dict)``.
+
+    Raises:
+        ValueError: On invalid shapes, zero valid pixels, degenerate PAN/Ps
+            (``GS_DEGENERATE_PAN``), or mathematical validation failure
+            (``GS_INVERSE_ERROR``).
+    """
+    if pan.ndim != 2:
+        raise ValueError(f"Expected 2D PAN array (H, W), got shape {pan.shape}.")
+    if ms.ndim != 3:
+        raise ValueError(f"Expected 3D MS array (h, w, C), got shape {ms.shape}.")
+
+    height, width = pan.shape
+    ms_h, ms_w, num_bands = ms.shape
+
+    if weights is None:
+        w_vec = np.full(num_bands, 1.0 / num_bands, dtype=np.float64)
+    else:
+        w_vec = np.asarray(weights, dtype=np.float64)
+        if w_vec.shape != (num_bands,):
+            raise ValueError(f"Expected weights shape ({num_bands},), got {w_vec.shape}.")
+        if abs(float(np.sum(w_vec)) - 1.0) > 1e-6:
+            raise ValueError(f"Gram-Schmidt weights must sum to 1.0, got {np.sum(w_vec)}.")
+
+    if (ms_h, ms_w) != (height, width):
+        ms_up = cv2.resize(
+            ms.astype(np.float32, copy=False),
+            (width, height),
+            interpolation=cv2.INTER_CUBIC,
+        )
+        if ms_up.ndim == 2:
+            ms_up = ms_up[:, :, np.newaxis]
+    else:
+        ms_up = ms
+
+    pan64 = pan.astype(np.float64, copy=False)
+    ms64 = ms_up.astype(np.float64, copy=False)
+
+    finite_mask = np.isfinite(pan64) & np.all(np.isfinite(ms64), axis=-1)
+    if valid_mask is not None:
+        if valid_mask.shape != (height, width):
+            raise ValueError(
+                f"valid_mask shape {valid_mask.shape} does not match PAN {(height, width)}."
+            )
+        effective_valid = finite_mask & valid_mask.astype(bool, copy=False)
+    else:
+        effective_valid = finite_mask
+
+    valid_count = int(np.count_nonzero(effective_valid))
+    total_pixels = int(height * width)
+    if valid_count == 0:
+        raise ValueError("GS_DEGENERATE_PAN: zero valid pixels in common support K.")
+
+    ms_valid = ms64[effective_valid]  # (N_valid, C)
+    pan_valid = pan64[effective_valid]  # (N_valid,)
+
+    pan_sim = ms_valid @ w_vec
+    sim_mean = float(np.mean(pan_sim, dtype=np.float64))
+    sim_std = float(np.std(pan_sim, ddof=0, dtype=np.float64))
+    pan_mean = float(np.mean(pan_valid, dtype=np.float64))
+    pan_std = float(np.std(pan_valid, ddof=0, dtype=np.float64))
+    ms_means = np.mean(ms_valid, axis=0, dtype=np.float64)
+
+    pan_scale = max(1.0, float(np.max(np.abs(pan_valid))))
+    sim_scale = max(1.0, float(np.max(np.abs(pan_sim))))
+    if pan_std <= 1e-8 * pan_scale or not np.isfinite(pan_std):
+        raise ValueError(
+            f"GS_DEGENERATE_PAN: PAN std ({pan_std:.3e}) <= threshold ({1e-8 * pan_scale:.3e})."
+        )
+    if sim_std <= 1e-8 * sim_scale or not np.isfinite(sim_std):
+        raise ValueError(
+            f"GS_DEGENERATE_PAN: simulated PAN std ({sim_std:.3e}) <= threshold ({1e-8 * sim_scale:.3e})."
+        )
+
+    # Forward Gram-Schmidt orthogonalization over K (lower-triangular phi).
+    gs = np.empty((valid_count, num_bands + 1), dtype=np.float64)
+    phi = np.zeros((num_bands + 1, num_bands + 1), dtype=np.float64)
+    degenerate_components: list[int] = []
+
+    gs[:, 0] = pan_sim - sim_mean
+    var_g0 = float(np.mean(gs[:, 0] ** 2, dtype=np.float64))
+
+    for b in range(1, num_bands + 1):
+        centered = ms_valid[:, b - 1] - ms_means[b - 1]
+        comp = centered.copy()
+        for k in range(b):
+            denom = float(np.mean(gs[:, k] ** 2, dtype=np.float64))
+            ref_var = max(1.0, float(np.mean(centered**2, dtype=np.float64)))
+            if denom <= 1e-18 * ref_var:
+                if k not in degenerate_components:
+                    degenerate_components.append(k)
+                phi[b, k] = 0.0
+                continue
+            phi[b, k] = float(np.mean(centered * gs[:, k], dtype=np.float64)) / denom
+            comp -= phi[b, k] * gs[:, k]
+        gs[:, b] = comp
+
+    # Identity inverse check (without replacing G0).
+    reconstructed_identity = np.empty((valid_count, num_bands), dtype=np.float64)
+    for b in range(1, num_bands + 1):
+        band = ms_means[b - 1] + gs[:, b]
+        for k in range(b):
+            band = band + phi[b, k] * gs[:, k]
+        reconstructed_identity[:, b - 1] = band
+
+    max_abs_input = max(1.0, float(np.max(np.abs(ms_valid))), float(np.max(np.abs(pan_valid))))
+    tol = 1e-8 * max_abs_input
+    inverse_max_abs_error = float(np.max(np.abs(reconstructed_identity - ms_valid)))
+    if not np.isfinite(inverse_max_abs_error) or inverse_max_abs_error > tol:
+        raise ValueError(
+            f"GS_INVERSE_ERROR: identity reconstruction error {inverse_max_abs_error:.3e} > {tol:.3e}."
+        )
+
+    # Histogram-matched PAN substitution (G0' = Pa - mu_s; G1..G4 unchanged).
+    g0_replaced = (pan_valid - pan_mean) * (sim_std / pan_std)
+    fused_classical = np.empty((valid_count, num_bands), dtype=np.float64)
+    for b in range(1, num_bands + 1):
+        band = ms_means[b - 1] + gs[:, b] + phi[b, 0] * g0_replaced
+        for k in range(1, b):
+            band = band + phi[b, k] * gs[:, k]
+        fused_classical[:, b - 1] = band
+
+    # Equivalent gain formulation: F_b = M_b + (cov(M_b, Ps) / var(Ps)) * (Pa - Ps).
+    pa_minus_ps = (g0_replaced + sim_mean) - pan_sim
+    gains = np.empty(num_bands, dtype=np.float64)
+    fused_gain = np.empty((valid_count, num_bands), dtype=np.float64)
+    for b in range(num_bands):
+        cov_b = float(np.mean((ms_valid[:, b] - ms_means[b]) * gs[:, 0], dtype=np.float64))
+        gains[b] = cov_b / var_g0
+        fused_gain[:, b] = ms_valid[:, b] + gains[b] * pa_minus_ps
+
+    equivalence_max_abs_error = float(np.max(np.abs(fused_classical - fused_gain)))
+    if not np.isfinite(equivalence_max_abs_error) or equivalence_max_abs_error > tol:
+        raise ValueError(
+            f"GS_INVERSE_ERROR: gain-form equivalence error {equivalence_max_abs_error:.3e} > {tol:.3e}."
+        )
+
+    # Use gain formulation when degenerate interior components exist for maximum numerical stability.
+    fused_valid = fused_gain if degenerate_components else fused_classical
+    if not np.all(np.isfinite(fused_valid)):
+        raise ValueError("NONFINITE_OUTPUT: Gram-Schmidt produced non-finite values over K.")
+
+    if clip_range is not None:
+        np.clip(fused_valid, clip_range[0], clip_range[1], out=fused_valid)
+
+    fused = np.full((height, width, num_bands), np.nan, dtype=np.float64)
+    fused[effective_valid] = fused_valid
+
+    stats: dict[str, object] = {
+        "method": "gram_schmidt_mode1_float64",
+        "gs_weights": w_vec.tolist(),
+        "gs_sim_mean": sim_mean,
+        "gs_sim_std": sim_std,
+        "gs_ms_means": ms_means.tolist(),
+        "gs_phi": phi.tolist(),
+        "gs_pan_mean": pan_mean,
+        "gs_pan_std": pan_std,
+        "gs_valid_pixel_count": valid_count,
+        "gs_valid_fraction": valid_count / total_pixels,
+        "gs_gains": gains.tolist(),
+        "gs_inverse_max_abs_error": inverse_max_abs_error,
+        "gs_equivalence_max_abs_error": equivalence_max_abs_error,
+        "gs_degenerate_components": degenerate_components,
+        "gs_status": "PASS",
+    }
+    return fused, stats
+
+
+def compute_spectral_consistency(
+    fused_chw: np.ndarray,
+    ref_8m_chw: np.ndarray,
+    fused_valid_hw: np.ndarray,
+    ref_valid_hw: np.ndarray,
+    *,
+    scale_ratio: int = 4,
+) -> dict[str, object]:
+    """Computes degraded-scale SAM (deg), ERGAS, and per-band RMSE (§7.5).
+
+    Degrades the fused 2 m image to 8 m via exact ``scale_ratio x scale_ratio``
+    area averaging (excluding any 8 m cell whose 16 sub-pixels are not all valid)
+    and compares strictly over the intersection with ``ref_valid_hw``.
+    """
+    c, h, w = fused_chw.shape
+    h_low, w_low = h // scale_ratio, w // scale_ratio
+    if ref_8m_chw.shape != (c, h_low, w_low):
+        raise ValueError(
+            f"Reference shape {ref_8m_chw.shape} does not match degraded fused {(c, h_low, w_low)}."
+        )
+
+    valid_blocks = fused_valid_hw.reshape(h_low, scale_ratio, w_low, scale_ratio)
+    all_sub_valid = np.all(valid_blocks, axis=(1, 3))
+    common_valid = all_sub_valid & ref_valid_hw.astype(bool, copy=False)
+    common_valid &= np.all(np.isfinite(ref_8m_chw), axis=0)
+
+    fused_blocks = fused_chw.astype(np.float64, copy=False).reshape(
+        c, h_low, scale_ratio, w_low, scale_ratio
+    )
+    degraded = np.mean(fused_blocks, axis=(2, 4))
+    common_valid &= np.all(np.isfinite(degraded), axis=0)
+
+    count = int(np.count_nonzero(common_valid))
+    if count == 0:
+        return {
+            "gs_comparison_count": 0,
+            "sam_mean_deg": None,
+            "sam_median_deg": None,
+            "ergas": None,
+            "ergas_note": "No valid common 8 m comparison cells.",
+            "rmse_per_band": [None] * c,
+        }
+
+    deg_v = degraded[:, common_valid]  # (C, N)
+    ref_v = ref_8m_chw.astype(np.float64, copy=False)[:, common_valid]  # (C, N)
+
+    rmse_per_band = [
+        float(np.sqrt(np.mean((deg_v[b] - ref_v[b]) ** 2, dtype=np.float64)))
+        for b in range(c)
+    ]
+
+    # Spectral Angle Mapper (SAM) in degrees excluding zero-norm vectors.
+    dot = np.sum(deg_v * ref_v, axis=0)
+    norm_deg = np.linalg.norm(deg_v, axis=0)
+    norm_ref = np.linalg.norm(ref_v, axis=0)
+    nonzero = (norm_deg > 1e-12) & (norm_ref > 1e-12)
+    if np.any(nonzero):
+        cos_theta = np.clip(dot[nonzero] / (norm_deg[nonzero] * norm_ref[nonzero]), -1.0, 1.0)
+        angles_deg = np.degrees(np.arccos(cos_theta))
+        sam_mean = float(np.mean(angles_deg))
+        sam_median = float(np.median(angles_deg))
+    else:
+        sam_mean = None
+        sam_median = None
+
+    # ERGAS = 100 * (h_gsd / l_gsd) * sqrt(mean_b((RMSE_b / mean(ref_b))^2))
+    ref_means = np.mean(ref_v, axis=1)
+    if np.any(np.abs(ref_means) <= 1e-8):
+        ergas = None
+        ergas_note = "Reference band mean near zero; ERGAS undefined."
+    else:
+        rel_sq = [(rmse_per_band[b] / float(ref_means[b])) ** 2 for b in range(c)]
+        ergas = float(100.0 * (1.0 / scale_ratio) * np.sqrt(np.mean(rel_sq)))
+        ergas_note = None
+
+    return {
+        "gs_comparison_count": count,
+        "sam_mean_deg": sam_mean,
+        "sam_median_deg": sam_median,
+        "ergas": ergas,
+        "ergas_note": ergas_note,
+        "rmse_per_band": rmse_per_band,
+    }

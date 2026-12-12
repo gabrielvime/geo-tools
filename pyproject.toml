@@ -1,6 +1,6 @@
 [project]
-name = "geoTilesGetter"
-version = "0.1.0"
+name = "geo-tools"
+version = "0.2.0"
 requires-python = ">=3.12"
 dependencies = [
     "geopandas==1.1.4",
@@ -12,5 +12,12 @@ dependencies = [
     "rasterio==1.5.1",
     "shapely==2.1.2",
     "scipy==1.18.1",
+    "pyyaml>=6.0.2",
+    "pyarrow>=18.0.0",
+    "pytest>=8.0.0",
     "spyder-kernels>=3.1.0,<3.2.0"
 ]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

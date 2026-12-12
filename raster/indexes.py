@@ -11,10 +11,10 @@ def ndvi(nir:np.float32, red:np.float32) -> np.float32:
         where=(denom != 0)
         )
 
-# Normalized Difference Water Indexs
+# Normalized Difference Water Index
 def ndwi(green:np.float32, nir:np.float32) -> np.float32:
-    num = nir - green
-    denom = nir + green
+    num = green - nir
+    denom = green + nir
     return np.divide(
         num,
         denom,
@@ -25,18 +25,37 @@ def ndwi(green:np.float32, nir:np.float32) -> np.float32:
 
 # Modified Normalized Difference Water Index 
 def mndwi(green, swir1):
+    num = green - swir1
     denom = green + swir1
-    return np.where(denom == 0, 0, (green - swir1) / denom)
+    return np.divide(
+        num,
+        denom,
+        out=np.zeros_like(num, dtype=np.float32),
+        where=(denom != 0)
+    )
 
 # Modified Bare Soil Index
-def mbi(swir1, swir2, nir, factor):
+def mbi(swir1, swir2, nir, factor=0.5):
+    num = swir1 - swir2 - nir
     denom = swir1 + swir2 + nir
-    return np.where(denom == 0, 0, ( (swir1 - swir2 - swir2) / denom ) + factor)
+    ratio = np.divide(
+        num,
+        denom,
+        out=np.zeros_like(num, dtype=np.float32),
+        where=(denom != 0)
+    )
+    return np.where(denom == 0, np.float32(0.0), ratio + factor)
 
 # Normalized Difference Red Edge Index 
 def ndre(nir, red_edge):
+    num = nir - red_edge
     denom = nir + red_edge
-    return np.where(denom == 0, 0, (nir - red_edge) / denom)
+    return np.divide(
+        num,
+        denom,
+        out=np.zeros_like(num, dtype=np.float32),
+        where=(denom != 0)
+    )
 
 
 # Land Surface Temperature (Landsat 8)

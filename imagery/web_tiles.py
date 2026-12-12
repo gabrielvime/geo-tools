@@ -14,7 +14,8 @@ from PIL import Image
 import time
 import random
 
-import shape_tools, config
+import config
+from shape import shape_tools
 
 def getData(gdf, shapefile_name, source):
     
@@ -34,7 +35,7 @@ def getData(gdf, shapefile_name, source):
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         }
 
-        exp_minx, exp_miny, exp_maxx, exp_maxy = part.bounds
+        exp_minx, exp_miny, exp_maxx, exp_maxy = part.total_bounds
 
         w_4326, s_4326, e_4326, n_4326 = transform_bounds("EPSG:3857", "EPSG:4326", exp_minx, exp_miny, exp_maxx, exp_maxy)
 
@@ -61,6 +62,10 @@ def getData(gdf, shapefile_name, source):
                 elif source == 'bing':
                     qk = mercantile.quadkey(tx, ty, config.ZOOM)
                     url = f""
+                    if not url:
+                        raise ValueError("Bing tile URL endpoint is not configured.")
+                else:
+                    raise ValueError(f"Unsupported web tile source: '{source}'")
                     
                 if requests_cont >= 100:
                     print(f'Limite de requisições excedido!! Pausando...')

@@ -1,57 +1,95 @@
-#import stac, shape_tools, config, web_tiles
+"""Main CLI dispatcher for geo-tools (inventory and pilot acquisition)."""
+
+from __future__ import annotations
+
 import argparse
-import cbers_example as cbers_imagery
-import sentinel2_example as sentinel_imagery
-import rasterio
-import numpy as np
-
-def main(source, test=False):
-
-    if test:
-        print(f'\n TEST MODE \n')
-        ##################################################################################
-
-        with rasterio.open("PA/CBERS/POSITIVE/850044-2014/cbers_850044-2014_2026-06-15_gram-schmidt_w-min-max_1-1.tiff") as source:
-            rgb_nir_imagery = source.read([1,2,3,5])
-
-        npz_file = np.load("normalization_bounds.npz")
-        p1 = npz_file["p1"]
-        p99 = npz_file["p99"]
-        print("Limites carregados (p1):", p1)
-        print("Limites carregados (p99):", p99)
-        print("Min/Max brutos da cena:", np.nanmin(rgb_nir_imagery, axis=(0, 1)), np.nanmax(rgb_nir_imagery, axis=(0, 1)))
-        
-            
-        ##############################################################################
-        exit()
+from pathlib import Path
+from typing import Sequence
 
 
-    #### BUILDING MINING DATASET FOR CBERS, SENTINEL AND LANDSAT ####
+def main(argv: Sequence[str] | None = None) -> int:
+  """Dispatches to inventory build or pilot acquisition pipelines."""
+  parser = argparse.ArgumentParser(
+      description="geo-tools: geographic inventory and pilot satellite acquisition CLI."
+  )
+  parser.add_argument(
+      "--source",
+      type=str,
+      required=True,
+      choices=["inventory", "pilot", "pilot-plan"],
+      help="Execution target: inventory, pilot, or pilot-plan.",
+  )
+  parser.add_argument(
+      "--config",
+      type=Path,
+      required=True,
+      help="Path to inventory/config.yaml.",
+  )
+  parser.add_argument(
+      "--output-dir",
+      type=Path,
+      default=None,
+      help="Optional output base directory for pilot runs.",
+  )
+  parser.add_argument(
+      "--run-id",
+      type=str,
+      default=None,
+      help="Optional explicit run ID (or target run ID when using --resume).",
+  )
+  parser.add_argument(
+      "--order",
+      type=str,
+      default=None,
+      help="Download/processing order preset or 'sensor:split' rules.",
+  )
+  parser.add_argument(
+      "--workers",
+      type=int,
+      default=None,
+      help="Number of simultaneous image acquisitions (default: 1).",
+  )
+  parser.add_argument(
+      "--resume",
+      action="store_true",
+      help="Resume an interrupted pilot run without re-downloading completed images.",
+  )
+  parser.add_argument(
+      "--limit",
+      type=int,
+      default=None,
+      help="Optional image cap when running pilot smoke tests.",
+  )
+  args = parser.parse_args(argv)
 
-    # FUSIONS
-    #   'gsa':
-    #   'gram-schmidt'
-    if source == 'cbers':
-        cbers_imagery.main(fusion='gram-schmidt', normalization='rs_10bit')
-    elif source == 'sentinel-2':
-        sentinel_imagery.main(source=source)
+  if args.source == "inventory":
+    from build_inventory import main as build_inventory_main  # pylint: disable=import-outside-toplevel
 
-    # list shapes
-    
+    return build_inventory_main(["--config", str(args.config)])
 
+  from acquire_dataset import main as acquire_main  # pylint: disable=import-outside-toplevel
 
-        
-        
+  cli_args = ["--config", str(args.config)]
+  if args.output_dir is not None:
+    cli_args += ["--output-dir", str(args.output_dir)]
+  if args.source == "pilot-plan":
+    cli_args.append("plan-pilot")
+    if args.run_id is not None:
+      cli_args += ["--run-id", str(args.run_id)]
+  else:
+    cli_args.append("run-pilot")
+    if args.run_id is not None:
+      cli_args += ["--run-id", str(args.run_id)]
+    if args.order is not None:
+      cli_args += ["--order", str(args.order)]
+    if args.workers is not None:
+      cli_args += ["--workers", str(args.workers)]
+    if args.resume:
+      cli_args.append("--resume")
+    if args.limit is not None:
+      cli_args += ["--limit", str(args.limit)]
+  return acquire_main(cli_args)
+
 
 if __name__ == "__main__":
-    
-    parser = argparse.ArgumentParser(description='get sattellite imagery from desired source')
-
-    parser.add_argument('--source', type=str, required=True, help='cbers, google, sentinel-2...')
-    parser.add_argument('--test', type=bool, required=False, help='test mode')
-
-    args = parser.parse_args()
-
-    main(source=args.source, test=args.test)
-
-    
+  raise SystemExit(main())
