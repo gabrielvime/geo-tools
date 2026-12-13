@@ -224,6 +224,16 @@ def test_quality_masks_invariants_and_scl_flags() -> None:
   assert qm.quality_flags_u8[1, 0] == FLAG_UNKNOWN and qm.validity_u8[1, 0] == 0
   assert qm.quality_flags_u8[1, 1] == 0 and qm.validity_u8[1, 1] == 1
   assert qm.valid_pixel_count == 11
+  assert qm.atmospheric_review_status == "scl_provisional"
+
+  # CBERS before manual atmospheric review: numeric_valid_fraction known, cloud/valid fractions None.
+  qm_cbers = build_quality_masks(n_mask, sensor_id="cbers")
+  assert qm_cbers.numeric_valid_fraction == pytest.approx(15.0 / 16.0)
+  assert qm_cbers.aoi_cloud_fraction is None
+  assert qm_cbers.aoi_shadow_fraction is None
+  assert qm_cbers.cloud_shadow_fraction is None
+  assert qm_cbers.valid_fraction is None
+  assert qm_cbers.atmospheric_review_status == "pending"
 
 
 # 9. Gram-Schmidt mathematical tests (§14)
@@ -263,7 +273,9 @@ def test_radiometry_cbers_sentinel_and_clipping_counts() -> None:
   # CBERS 10-bit verification & scaling (0, 512, 1023 -> 0, 512/1023, 1).
   raw_ok = {"red": np.array([[0, 512, 1023]], dtype=np.uint16)}
   vm = {"red": np.ones((1, 3), dtype=bool)}
-  assert verify_cbers_10bit_coding(raw_ok, vm, expected_dn_max=1023)["confirmed"] is True
+  dn_res = verify_cbers_10bit_coding(raw_ok, vm, expected_dn_max=1023)
+  assert dn_res["confirmed"] is True
+  assert dn_res["global_min"] == 0.0 and dn_res["global_max"] == 1023.0
 
   raw_bad = {"red": np.array([[0, 2000]], dtype=np.uint16)}
   with pytest.raises(ValueError, match="RADIOMETRY_UNRESOLVED"):
@@ -693,3 +705,421 @@ def test_pipeline_parallel_workers_and_resume_preserves_completed(
       / "SENTINEL_AOI_R000001_C000002_A0001.tif"
   )
   assert expected_tif2.is_file()
+  # Verify review_workspace (self-contained per-AOI folders) and per-stage timing columns.
+  ws = summary2.run_dir / "review_workspace"
+  assert (ws / "review_app.html").is_file()
+  assert (ws / "serve_review.py").is_file()
+  pos_dir = ws / "qgis_aois" / "sentinel" / "positive" / "SENTINEL_AOI_R000001_C000001"
+  neg_dir = ws / "qgis_aois" / "sentinel" / "negative" / "SENTINEL_AOI_R000001_C000002"
+  assert (pos_dir / "SENTINEL_AOI_R000001_C000001_A0001.tif").is_file()
+  assert (pos_dir / "cloud_mask.gpkg").is_file()
+  assert (pos_dir / "mining_mask.gpkg").is_file()
+  assert (pos_dir / "mining_mask.tif").is_file()
+  assert (neg_dir / "SENTINEL_AOI_R000001_C000002_A0001.tif").is_file()
+  assert (neg_dir / "cloud_mask.gpkg").is_file()
+  assert (neg_dir / "mining_mask.tif").is_file()
+  assert not (neg_dir / "mining_mask.gpkg").exists()
+  samples_out = pd.read_parquet(summary2.run_dir / "metadata" / "samples.parquet")
+  assert "t_p03_download_s" in samples_out.columns
+  assert samples_out["t_p07_export_s"].notna().all()
+
+
+# 20. RGB preview triage metrics
+def test_rgb_preview_screening_flags_nodata_and_clouds() -> None:
+  from acquisition.screening import compute_rgb_visibility_metrics
+
+  clean = np.full((3, 64, 64), 0.15, dtype=np.float32)
+  valid = np.ones((64, 64), dtype=bool)
+  m_clean = compute_rgb_visibility_metrics(clean, valid, sensor_id="cbers")
+  assert m_clean["recommended"] is True
+  assert m_clean["visibility_score"] > 0.9
+
+  # >1% NoData must fail recommendation.
+  valid_nd = valid.copy()
+  valid_nd[:10, :] = False
+  m_nd = compute_rgb_visibility_metrics(clean, valid_nd, sensor_id="cbers")
+  assert m_nd["recommended"] is False
+
+  # Heavily clouded CBERS scene (bright across RGB) must fail recommendation.
+  cloudy = clean.copy()
+  cloudy[:, :40, :] = 0.85
+  m_cloud = compute_rgb_visibility_metrics(cloudy, valid, sensor_id="cbers")
+  assert m_cloud["recommended"] is False
+  assert m_cloud["preview_bright_fraction"] > 0.5
+
+
+# 21. Manual QGIS cloud/shadow mask ingestion + automatic validity_mask recalculation
+def test_qgis_manual_mask_updates_validity_and_metadata(tmp_path: Path) -> None:
+  import geopandas as gpd
+  from shapely.geometry import box
+
+  from acquisition.export import load_manual_cloud_shadow_mask, save_gs_before_after_png
+  from acquisition.review_workspace import apply_human_review_and_masks, build_review_workspace
+
+  bounds = (5_000_000.0, 9_000_000.0, 5_003_840.0, 9_003_840.0)
+  grid = build_target_grid("AOI_M", "sentinel", bounds, gsd_m=10.0, width=384, height=384)
+
+  run_dir = tmp_path / "RUN_MASK"
+  sid = "SENTINEL_AOI_M"
+  aid = "SENTINEL_AOI_M_A0001"
+  exp = export_and_verify_attempt(
+      image_chw_f32=np.full((6, 384, 384), 0.2, dtype=np.float32),
+      masks=build_quality_masks(np.zeros((384, 384), dtype=bool), sensor_id="sentinel"),
+      grid=grid,
+      band_names=SENTINEL_BAND_NAMES,
+      radiometric_unit="boa_reflectance",
+      processed_dir=run_dir / "processed" / "sentinel" / sid / aid,
+      quality_dir=run_dir / "quality" / "sentinel" / sid / aid,
+  )
+  assert exp.cloud_shadow_mask_path.is_file()
+
+  # Populate minimal run metadata and build review_workspace.
+  meta_dir = run_dir / "metadata"
+  meta_dir.mkdir(parents=True, exist_ok=True)
+  sample_row = {
+      "sample_id": sid, "attempt_id": aid, "aoi_id": "AOI_M", "sensor_id": "sentinel",
+      "split": "train", "group_id": "G1", "source_type": "both", "class_candidate": "positive",
+      "pair_id": None, "is_initial_plan": True, "is_effective_attempt": True,
+      "stac_item_id": "S2_1", "acquisition_datetime": "2023-08-01T14:00:00Z",
+      "attempt_status": "review_pending", "grid_pass": True, "finite_pass": True,
+      "range_pass": True, "mask_pass": True, "valid_fraction": 1.0,
+      "nodata_fraction": 0.0, "nodata_max_distance_m": 0.0,
+  }
+  pd.DataFrame([sample_row]).to_parquet(meta_dir / "samples.parquet", index=False)
+  pd.DataFrame([sample_row]).to_parquet(meta_dir / "attempts.parquet", index=False)
+  (run_dir / "pilot_selection.json").write_text('{"case_coverage": []}', encoding="utf-8")
+
+  ws_dir = build_review_workspace(
+      run_dir=run_dir,
+      sample_rows=[sample_row],
+      pair_rows=[],
+      aoi_bounds_map={"AOI_M": bounds},
+  )
+  # Draw a cloud polygon covering the west half (50%) in the AOI folder GeoPackage.
+  aoi_folder = ws_dir / "qgis_aois" / "sentinel" / "positive" / sid
+  assert (aoi_folder / f"{aid}.tif").is_file()
+  gpkg = aoi_folder / "cloud_mask.gpkg"
+  poly = box(bounds[0], bounds[1], bounds[0] + 1920.0, bounds[3])
+  gdf = gpd.GeoDataFrame(
+      [{"mask_class": "cloud", "note": "manual qgis test", "geometry": poly}],
+      crs="EPSG:10857",
+  )
+  gdf.to_file(gpkg, layer="cloud_shadow_polygons", driver="GPKG")
+
+  cloud_hw, shadow_hw, src_type, sha = load_manual_cloud_shadow_mask(gpkg, grid)
+  assert src_type == "qgis_vector" and sha is not None
+  assert np.mean(cloud_hw) == pytest.approx(0.5, abs=0.01)
+  assert not np.any(shadow_hw)
+
+  # Draw a mining polygon covering the east quarter (25%) in the AOI folder mining_mask.gpkg.
+  mining_gpkg = aoi_folder / "mining_mask.gpkg"
+  assert mining_gpkg.is_file()
+  assert (aoi_folder / "mining_mask.tif").is_file()
+  mining_poly = box(bounds[0] + 2880.0, bounds[1], bounds[2], bounds[3])
+  gpd.GeoDataFrame(
+      [{"class_id": 1, "note": "garimpo test", "geometry": mining_poly}],
+      crs="EPSG:10857",
+  ).to_file(mining_gpkg, layer="mining_polygons", driver="GPKG")
+
+  # Apply review + QGIS masks (cloud + mining) and confirm validity_mask & metadata updated.
+  res = apply_human_review_and_masks(run_dir)
+  assert res["masks_applied"] == 1
+  assert res["mining_masks_applied"] == 1
+  updated = pd.read_parquet(meta_dir / "samples.parquet").iloc[0]
+  assert updated["atmospheric_review_status"] == "reviewed"
+  assert updated["manual_cloud_shadow_mask_source"] == "qgis_vector"
+  assert updated["manual_cloud_shadow_mask_sha256"] == sha
+  assert float(updated["cloud_shadow_fraction"]) == pytest.approx(0.5, abs=0.01)
+  assert float(updated["valid_fraction"]) == pytest.approx(0.5, abs=0.01)
+  assert updated["mining_mask_source"] == "qgis_vector"
+  assert float(updated["mining_fraction"]) == pytest.approx(0.25, abs=0.01)
+  assert (run_dir / updated["mining_mask_path"]).is_file()
+  with rasterio.open(exp.validity_mask_path) as sv:
+    assert float(np.mean(sv.read(1) == 1)) == pytest.approx(0.5, abs=0.01)
+
+  # Verify GS before/after comparison PNG helper runs cleanly.
+  gs_png = save_gs_before_after_png(
+      sample_id="CBERS_TEST",
+      ms_before_chw_unit=np.full((4, 128, 128), 0.25, dtype=np.float32),
+      fused_after_chw_unit=np.full((4, 128, 128), 0.26, dtype=np.float32),
+      pan_hw_unit=np.linspace(0.1, 0.8, 128 * 128, dtype=np.float32).reshape(128, 128),
+      valid_hw=np.ones((128, 128), dtype=bool),
+      gs_stats={"sam_mean_deg": 1.1, "ergas": 1.5, "gs_inverse_max_abs_error": 1e-13},
+      output_png=tmp_path / "gs_cmp.png",
+      zoom_px=64,
+  )
+  assert gs_png.is_file() and gs_png.stat().st_size > 500
+
+
+# 22. Pair residual coregistration shift measurement & shift-adjusted common validity
+def test_measure_pair_coregistration_detects_known_shift(tmp_path: Path) -> None:
+  from acquisition.export import measure_pair_coregistration
+
+  bounds = (5_000_000.0, 9_000_000.0, 5_003_840.0, 9_003_840.0)
+  cg = build_target_grid("AOI_SHIFT", "cbers", bounds, gsd_m=2.0, width=1920, height=1920)
+  sg = build_target_grid("AOI_SHIFT", "sentinel", bounds, gsd_m=10.0, width=384, height=384)
+
+  # Create structured textured scene on 10 m grid (checker/sinusoid + random features).
+  rng = np.random.default_rng(123)
+  yy, xx = np.mgrid[0:384, 0:384]
+  base_10m = (
+      0.35
+      + 0.15 * np.sin(xx / 9.0) * np.cos(yy / 11.0)
+      + 0.10 * rng.uniform(-1.0, 1.0, size=(384, 384))
+  ).clip(0.05, 0.95).astype(np.float32)
+
+  s_img = np.repeat(base_10m[np.newaxis, :, :], 6, axis=0)
+  # Shift CBERS by (+20 m in X, -10 m in Y) => (+2 px col, -1 px row) on 10 m grid.
+  shifted_10m = np.roll(np.roll(base_10m, shift=-1, axis=0), shift=2, axis=1)
+  c_2m = np.repeat(np.repeat(shifted_10m, 5, axis=0), 5, axis=1)
+  c_img = np.repeat(c_2m[np.newaxis, :, :], 4, axis=0)
+
+  c_exp = export_and_verify_attempt(
+      image_chw_f32=c_img,
+      masks=build_quality_masks(np.zeros((1920, 1920), dtype=bool), sensor_id="cbers"),
+      grid=cg,
+      band_names=CBERS_BAND_NAMES,
+      radiometric_unit="scaled_dn",
+      processed_dir=tmp_path / "CBERS_SHIFT_A0001",
+      quality_dir=tmp_path / "q_c_shift",
+  )
+  s_exp = export_and_verify_attempt(
+      image_chw_f32=s_img,
+      masks=build_quality_masks(np.zeros((384, 384), dtype=bool), sensor_id="sentinel"),
+      grid=sg,
+      band_names=SENTINEL_BAND_NAMES,
+      radiometric_unit="boa_reflectance",
+      processed_dir=tmp_path / "SENTINEL_SHIFT_A0001",
+      quality_dir=tmp_path / "q_s_shift",
+  )
+
+  coreg = measure_pair_coregistration(
+      cbers_image_path=c_exp.image_path,
+      sentinel_image_path=s_exp.image_path,
+      cbers_validity_path=c_exp.validity_mask_path,
+      sentinel_validity_path=s_exp.validity_mask_path,
+  )
+  assert coreg["tie_points_count"] >= 8
+  assert abs(abs(coreg["shift_dx_m"]) - 20.0) <= 2.5
+  assert abs(abs(coreg["shift_dy_m"]) - 10.0) <= 2.5
+  assert coreg["coregistration_rmse_m"] == pytest.approx(np.hypot(20.0, 10.0), abs=3.0)
+  assert coreg["shift_adjusted_common_valid_fraction"] < coreg["common_valid_fraction"]
+
+
+# 23. Cloud-free confirmation (deleted cloud_mask.gpkg / no_clouds=True) & exclusive decision
+def test_cloud_free_deletion_and_exclusive_decision(tmp_path: Path) -> None:
+  import json
+
+  from acquisition.review_workspace import apply_human_review_and_masks, build_review_workspace
+
+  bounds = (5_000_000.0, 9_000_000.0, 5_003_840.0, 9_003_840.0)
+  grid = build_target_grid("AOI_CLR", "sentinel", bounds, gsd_m=10.0, width=384, height=384)
+  run_dir = tmp_path / "RUN_CLEAR"
+  sid = "SENTINEL_AOI_CLR"
+  aid = "SENTINEL_AOI_CLR_A0001"
+  nodata = np.zeros((384, 384), dtype=bool)
+  nodata[0, :10] = True
+  exp = export_and_verify_attempt(
+      image_chw_f32=np.full((6, 384, 384), 0.2, dtype=np.float32),
+      masks=build_quality_masks(nodata, sensor_id="sentinel"),
+      grid=grid,
+      band_names=SENTINEL_BAND_NAMES,
+      radiometric_unit="boa_reflectance",
+      processed_dir=run_dir / "processed" / "sentinel" / sid / aid,
+      quality_dir=run_dir / "quality" / "sentinel" / sid / aid,
+  )
+  meta_dir = run_dir / "metadata"
+  meta_dir.mkdir(parents=True, exist_ok=True)
+  sample_row = {
+      "sample_id": sid, "attempt_id": aid, "aoi_id": "AOI_CLR", "sensor_id": "sentinel",
+      "split": "train", "group_id": "G1", "source_type": "manual_negative_point",
+      "class_candidate": "negative", "pair_id": None, "is_initial_plan": True,
+      "is_effective_attempt": True, "stac_item_id": "S2_CLR",
+      "acquisition_datetime": "2023-08-01T14:00:00Z", "attempt_status": "review_pending",
+      "grid_pass": True, "finite_pass": True, "range_pass": True, "mask_pass": True,
+      "numeric_valid_fraction": float(1.0 - 10 / (384 * 384)),
+      "valid_fraction": None, "cloud_fraction": None, "shadow_fraction": None,
+      "cloud_shadow_fraction": None, "atmospheric_review_status": "pending",
+      "nodata_fraction": float(10 / (384 * 384)), "nodata_max_distance_m": 10.0,
+  }
+  pd.DataFrame([sample_row]).to_parquet(meta_dir / "samples.parquet", index=False)
+  pd.DataFrame([sample_row]).to_parquet(meta_dir / "attempts.parquet", index=False)
+  (run_dir / "pilot_selection.json").write_text('{"case_coverage": []}', encoding="utf-8")
+
+  ws_dir = build_review_workspace(
+      run_dir=run_dir, sample_rows=[sample_row], pair_rows=[], aoi_bounds_map={"AOI_CLR": bounds},
+  )
+  neg_folder = ws_dir / "qgis_aois" / "sentinel" / "negative" / sid
+  assert (neg_folder / f"{aid}.tif").is_file()
+  assert (neg_folder / "mining_mask.tif").is_file()
+  assert not (neg_folder / "mining_mask.gpkg").exists()
+
+  # Simulate user deleting cloud_mask.gpkg and marking Accepted + No clouds in review_app.html.
+  (neg_folder / "cloud_mask.gpkg").unlink()
+  review_data = json.loads((ws_dir / "human_review.json").read_text(encoding="utf-8"))
+  review_data["samples"][0]["decision"] = "accepted"
+  review_data["samples"][0]["approved"] = True
+  review_data["samples"][0]["rejected"] = False
+  review_data["samples"][0]["no_clouds"] = True
+  (ws_dir / "human_review.json").write_text(json.dumps(review_data), encoding="utf-8")
+
+  res = apply_human_review_and_masks(run_dir)
+  assert res["reviews_applied"] == 1
+  assert res["masks_applied"] == 0
+
+  updated = pd.read_parquet(meta_dir / "samples.parquet").iloc[0]
+  assert updated["attempt_status"] == "accepted"
+  assert updated["review_status"] == "approved"
+  assert updated["atmospheric_review_status"] == "reviewed"
+  assert updated["manual_cloud_shadow_mask_source"] == "human_confirmed_clear"
+  assert float(updated["cloud_fraction"]) == 0.0
+  assert float(updated["cloud_shadow_fraction"]) == 0.0
+  assert float(updated["valid_fraction"]) == pytest.approx(float(updated["numeric_valid_fraction"]), abs=1e-6)
+  assert updated["mining_mask_source"] == "negative_zero_auto"
+  assert float(updated["mining_fraction"]) == 0.0
+  assert exp.validity_mask_path.is_file()
+
+
+# 24. Vector mask repair, AOI clipping, overlap dissolve, relabeling & final dataset consolidation
+def test_vector_hygiene_and_finalize_dataset(tmp_path: Path) -> None:
+  import json
+
+  import geopandas as gpd
+  from shapely.geometry import Polygon, box
+
+  from acquisition.export import clean_and_clip_mask_geometries
+  from acquisition.finalize import finalize_dataset_from_run
+  from acquisition.review_workspace import build_review_workspace
+
+  bounds = (5_000_000.0, 9_000_000.0, 5_003_840.0, 9_003_840.0)
+  x0, y0, x1, y1 = bounds
+
+  # 1. Unit check: self-intersecting bowtie + overlapping + out-of-bounds polygons.
+  bowtie = Polygon([
+      (x0 + 100, y0 + 100), (x0 + 500, y0 + 500),
+      (x0 + 500, y0 + 100), (x0 + 100, y0 + 500), (x0 + 100, y0 + 100),
+  ])
+  overlap_a = box(x0 + 1000, y0 + 1000, x0 + 2000, y0 + 2000)
+  overlap_b = box(x0 + 1500, y0 + 1500, x0 + 2500, y0 + 2500)
+  oob_poly = box(x1 - 200, y0 + 100, x1 + 500, y0 + 600)
+
+  polys, stats = clean_and_clip_mask_geometries(
+      [bowtie, overlap_a, overlap_b, oob_poly], bounds, dissolve=True
+  )
+  assert stats["raw_polygon_count"] == 4
+  assert stats["invalid_repaired_count"] == 1
+  assert stats["out_of_bounds_clipped_count"] == 1
+  assert stats["overlapping_pairs_count"] >= 1
+  assert stats["area_clipped_m2"] > 0.0
+  aoi_box = box(*bounds).buffer(1e-6)
+  for p in polys:
+    assert p.is_valid
+    assert aoi_box.contains(p)
+  for i in range(len(polys)):
+    for j in range(i + 1, len(polys)):
+      assert not polys[i].overlaps(polys[j])
+
+  # 2. End-to-end finalize-dataset:
+  #    - AOI_P1 (train, s2): positive with overlapping + OOB mining polygons -> accepted
+  #    - AOI_R1 (train, s2): candidate positive relabeled to negative -> accepted with 0 mask
+  #    - AOI_PAIR (test_paired, cbers rejected + s2 accepted) -> s2 demoted to test_exclusive
+  run_dir = tmp_path / "RUN_FIN"
+  meta_dir = run_dir / "metadata"
+  meta_dir.mkdir(parents=True, exist_ok=True)
+  (run_dir / "pilot_selection.json").write_text('{"case_coverage": []}', encoding="utf-8")
+
+  rows = []
+  bounds_map = {}
+  specs = [
+      ("AOI_P1", "sentinel", "train", "G1", "positive", None, 10.0, 384),
+      ("AOI_R1", "sentinel", "train", "G2", "positive", None, 10.0, 384),
+      ("AOI_PAIR", "cbers", "test", "G3", "positive", "PAIR_T1", 2.0, 1920),
+      ("AOI_PAIR", "sentinel", "test", "G3", "positive", "PAIR_T1", 10.0, 384),
+  ]
+  for aoi_id, sensor, split, grp, cls_c, pid, gsd, dim in specs:
+    sid = format_sample_id(sensor, aoi_id)
+    aid = f"{sid}_A0001"
+    b = bounds
+    bounds_map[aoi_id] = b
+    grid = build_target_grid(aoi_id, sensor, b, gsd_m=gsd, width=dim, height=dim)
+    nbands = 4 if sensor == "cbers" else 6
+    bnames = CBERS_BAND_NAMES if sensor == "cbers" else SENTINEL_BAND_NAMES
+    unit = "scaled_dn" if sensor == "cbers" else "boa_reflectance"
+    export_and_verify_attempt(
+        image_chw_f32=np.full((nbands, dim, dim), 0.25, dtype=np.float32),
+        masks=build_quality_masks(np.zeros((dim, dim), dtype=bool), sensor_id=sensor),
+        grid=grid,
+        band_names=bnames,
+        radiometric_unit=unit,
+        processed_dir=run_dir / "processed" / sensor / sid / aid,
+        quality_dir=run_dir / "quality" / sensor / sid / aid,
+    )
+    rows.append({
+        "sample_id": sid, "attempt_id": aid, "aoi_id": aoi_id, "sensor_id": sensor,
+        "split": split, "group_id": grp, "source_type": "both", "class_candidate": cls_c,
+        "pair_id": pid, "is_initial_plan": True, "is_effective_attempt": True,
+        "stac_item_id": f"ITEM_{sid}", "acquisition_datetime": "2023-08-01T14:00:00Z",
+        "attempt_status": "review_pending", "grid_pass": True, "finite_pass": True,
+        "range_pass": True, "mask_pass": True, "numeric_valid_fraction": 1.0,
+        "valid_fraction": None, "cloud_fraction": None, "shadow_fraction": None,
+        "cloud_shadow_fraction": None, "atmospheric_review_status": "pending",
+        "nodata_fraction": 0.0, "nodata_max_distance_m": 0.0,
+    })
+
+  pd.DataFrame(rows).to_parquet(meta_dir / "samples.parquet", index=False)
+  pd.DataFrame(rows).to_parquet(meta_dir / "attempts.parquet", index=False)
+
+  ws_dir = build_review_workspace(
+      run_dir=run_dir, sample_rows=rows, pair_rows=[], aoi_bounds_map=bounds_map
+  )
+
+  # Draw overlapping + OOB mining polygons on SENTINEL_AOI_P1 and SENTINEL_AOI_PAIR.
+  for target_sid in ("SENTINEL_AOI_P1", "SENTINEL_AOI_PAIR"):
+    mgpkg = ws_dir / "qgis_aois" / "sentinel" / "positive" / target_sid / "mining_mask.gpkg"
+    gpd.GeoDataFrame(
+        [
+            {"class_id": 1, "note": "a", "geometry": overlap_a},
+            {"class_id": 1, "note": "b", "geometry": overlap_b},
+            {"class_id": 1, "note": "oob", "geometry": oob_poly},
+        ],
+        crs="EPSG:10857",
+    ).to_file(mgpkg, layer="mining_polygons", driver="GPKG", geometry_type="MultiPolygon")
+
+  # Set human_review decisions.
+  hr = json.loads((ws_dir / "human_review.json").read_text(encoding="utf-8"))
+  for rec in hr["samples"]:
+    sid = rec["sample_id"]
+    if sid == "CBERS_AOI_PAIR":
+      rec["decision"] = "rejected"
+      rec["rejection_reason"] = "EXCESS_CLOUD"
+    elif sid == "SENTINEL_AOI_R1":
+      rec["decision"] = "accepted"
+      rec["no_clouds"] = True
+      rec["candidate_class_review"] = "relabel_to_negative"
+    else:
+      rec["decision"] = "accepted"
+      rec["no_clouds"] = True
+      rec["candidate_class_review"] = "confirmed_positive"
+  (ws_dir / "human_review.json").write_text(json.dumps(hr), encoding="utf-8")
+
+  final_dir = tmp_path / "final_dataset"
+  audit = finalize_dataset_from_run(run_dir, final_dir)
+  assert audit["audit_status"] == "PASS"
+  assert audit["counts"]["accepted"] == 3
+  assert audit["counts"]["rejected"] == 1
+  assert audit["counts"]["reclassified"] == 1
+  assert len(audit["pair_demotions"]) == 1
+  assert audit["pair_demotions"][0]["sample_id"] == "SENTINEL_AOI_PAIR"
+
+  manifest_df = pd.read_csv(final_dir / "manifest.csv", keep_default_na=False)
+  assert len(manifest_df) == 3
+  pair_row = manifest_df[manifest_df["id"] == "AOI_PAIR_s2"].iloc[0]
+  assert pair_row["split"] == "test_exclusive"
+  assert pair_row["pair"] == ""
+
+  final_meta = pd.read_parquet(final_dir / "metadata" / "samples.parquet")
+  relabeled = final_meta[final_meta["sample_id"] == "SENTINEL_AOI_R1"].iloc[0]
+  assert relabeled["confirmed_class"] == "negative"
+  assert relabeled["reclassified_from"] == "positive"
+  assert relabeled["mining_mask_source"] == "relabeled_negative_zero"
+  assert int(relabeled["mining_pixel_count"]) == 0

@@ -36,6 +36,12 @@ DEFAULT_PILOT_CONFIG: dict[str, Any] = {
         "max_concurrent_acquisitions": 1,
         "max_concurrent_downloads": 4,
         "max_concurrent_processing": 2,
+        "screen_rgb_previews": True,
+        "enable_scene_substitution": True,
+        "preview_max_nodata_fraction": 0.01,
+        "preview_max_bright_fraction": 0.25,
+        "preview_size_px": 192,
+        "max_alternative_candidates": 4,
         "diagnostics": {
             "valid_fraction_review_below": 0.90,
             "geometric_residual_review_above_m": 10.0,
@@ -76,7 +82,7 @@ DEFAULT_PILOT_CONFIG: dict[str, Any] = {
         },
     },
     "preprocessing": {
-        "version": "1.0.1",
+        "version": "1.1.0",
         "grid": {
             "epsg": 10857,
             "origin_x": 0.0,

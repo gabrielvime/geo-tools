@@ -9,6 +9,7 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 from pathlib import Path
 from typing import Sequence
@@ -16,8 +17,11 @@ from typing import Sequence
 import pandas as pd
 
 from acquisition.config import load_pilot_config
+from acquisition.finalize import finalize_dataset_from_run
 from acquisition.manifest_export import export_dualstem_manifest
 from acquisition.pipeline import run_pilot_pipeline
+from acquisition.review_workspace import apply_human_review_and_masks
+from acquisition.test_runner import run_pytest_and_export
 
 
 def _default_output_base(config_path: Path, cfg_output_dir: str) -> Path:
@@ -73,43 +77,107 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
       "run-pilot",
       help="Run full P01–P08 pilot pipeline into <output-dir>/<run_id>/.",
   )
-  p_run.add_argument("--run-id", type=str, default=None)
-  p_run.add_argument(
-      "--order",
-      type=str,
-      default=None,
-      help=(
-          "Download/processing order preset (sentinel-train-first, cbers-train-first, "
-          "sentinel-first, cbers-first, manifest) or comma-separated 'sensor:split' rules "
-          "(e.g. 'sentinel:train,cbers:train,sentinel:*,cbers:*')."
-      ),
+  p_full = sub.add_parser(
+      "run-dataset",
+      help="Run full-dataset acquisition (all 1,600 images or filtered by --sensor) into /dataset/runs/<run_id>/.",
   )
-  p_run.add_argument(
-      "--workers",
-      type=int,
-      default=None,
-      help="Number of simultaneous image acquisitions (default: 1).",
+  for p_acq in (p_run, p_full):
+    p_acq.add_argument("--run-id", type=str, default=None)
+    p_acq.add_argument(
+        "--sensor",
+        type=str,
+        default=None,
+        choices=["sentinel", "cbers"],
+        help="Optional sensor filter so Sentinel and CBERS can run in separate terminals.",
+    )
+    p_acq.add_argument(
+        "--order",
+        type=str,
+        default=None,
+        help=(
+            "Download/processing order preset (sentinel-train-first, cbers-train-first, "
+            "sentinel-first, cbers-first, manifest) or comma-separated 'sensor:split' rules "
+            "(e.g. 'sentinel:train,sentinel:*' or 'cbers:train,cbers:*')."
+        ),
+    )
+    p_acq.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="Number of simultaneous image acquisitions (default: 1).",
+    )
+    p_acq.add_argument(
+        "--resume",
+        action="store_true",
+        help=(
+            "Resume an interrupted run (specified by --run-id or the latest existing "
+            "run), preserving completed images and reusing valid raw cutouts."
+        ),
+    )
+    p_acq.add_argument(
+        "--retry-wait",
+        type=float,
+        default=None,
+        help="Seconds to wait before retrying after a connection error (default: 60).",
+    )
+    p_acq.add_argument(
+        "--reuse-raw-from",
+        type=Path,
+        default=None,
+        help="Prior run directory whose STAC cache and raw cutouts will be reused.",
+    )
+    p_acq.add_argument(
+        "--manual-masks-dir",
+        type=Path,
+        default=None,
+        help="Optional directory with QGIS manual cloud/shadow masks (.gpkg/.tif).",
+    )
+    p_acq.add_argument(
+        "--no-screen",
+        action="store_true",
+        help="Disable RGB preview screening prior to full band download.",
+    )
+    p_acq.add_argument(
+        "--no-substitute",
+        action="store_true",
+        help="Disable automatic STAC alternative scene substitution on NoData/cloud flags.",
+    )
+    p_acq.add_argument(
+        "--run-tests",
+        action="store_true",
+        help="Run automated pytest suite and export test results into the report.",
+    )
+    p_acq.add_argument(
+        "--tests-report",
+        type=Path,
+        default=None,
+        help="Optional pre-exported pytest results JSON to embed in the report.",
+    )
+    p_acq.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Optional limit on number of rows processed (smoke test).",
+    )
+
+  p_rev = sub.add_parser(
+      "apply-review",
+      help="Ingest manual QGIS cloud/shadow masks & human_review.json into pilot metadata.",
   )
-  p_run.add_argument(
-      "--resume",
-      action="store_true",
-      help=(
-          "Resume an interrupted run (specified by --run-id or the latest existing "
-          "run), preserving completed images and reusing valid raw cutouts."
-      ),
+  p_rev.add_argument("--run-dir", type=Path, required=True)
+  p_rev.add_argument("--review-json", type=Path, default=None)
+  p_rev.add_argument("--masks-dir", type=Path, default=None)
+
+  p_fin = sub.add_parser(
+      "finalize-dataset",
+      help="Apply review/masks (repair, clip, dissolve, relabel) and organize final dataset.",
   )
-  p_run.add_argument(
-      "--retry-wait",
-      type=float,
-      default=None,
-      help="Seconds to wait before retrying after a connection error (default: 60).",
-  )
-  p_run.add_argument(
-      "--limit",
-      type=int,
-      default=None,
-      help="Optional limit on number of pilot rows processed (smoke test).",
-  )
+  p_fin.add_argument("--run-dir", type=Path, required=True)
+  p_fin.add_argument("--output-dir", type=Path, required=True)
+  p_fin.add_argument("--review-json", type=Path, default=None)
+  p_fin.add_argument("--masks-dir", type=Path, default=None)
+  p_fin.add_argument("--skip-apply-review", action="store_true")
+  p_fin.add_argument("--copy-files", action="store_true")
 
   p_exp = sub.add_parser(
       "export-manifest",
@@ -148,27 +216,85 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     return 0
 
-  if args.command == "run-pilot":
+  if args.command in ("run-pilot", "run-dataset"):
+    is_full = args.command == "run-dataset"
     if args.retry_wait is not None:
       if args.retry_wait < 0:
         raise ValueError(f"--retry-wait must be >= 0, got {args.retry_wait}.")
       cfg.pilot["http_retry_wait_s"] = float(args.retry_wait)
+
+    tests_results = None
+    if args.tests_report is not None and args.tests_report.is_file():
+      raw_t = json.loads(args.tests_report.read_text(encoding="utf-8"))
+      tests_results = raw_t.get("tests", raw_t) if isinstance(raw_t, dict) else raw_t
+    elif args.run_tests:
+      tests_dir = Path(__file__).resolve().parent / "tests"
+      tests_results = run_pytest_and_export(tests_dir)
+
+    target_out_base = (
+        args.output_dir.expanduser().resolve()
+        if args.output_dir is not None
+        else (
+            _default_output_base(args.config, "runs")
+            if is_full
+            else out_base
+        )
+    )
+
     summary = run_pilot_pipeline(
         cfg,
-        output_base_dir=out_base,
+        output_base_dir=target_out_base,
         run_id=args.run_id,
         plan_only=False,
         limit=args.limit,
         acquisition_order=args.order,
         workers=args.workers,
         resume=args.resume,
+        reuse_raw_from=args.reuse_raw_from,
+        manual_masks_dir=args.manual_masks_dir,
+        tests_results=tests_results,
+        screen_previews=False if args.no_screen else None,
+        enable_substitution=False if args.no_substitute else None,
+        full_dataset=is_full,
+        sensor_filter=args.sensor,
     )
     print(
-        f"[run-pilot] DONE | run_id={summary.run_id}, gate={summary.automatic_gate}, "
+        f"[{args.command}] DONE | run_id={summary.run_id}, gate={summary.automatic_gate}, "
         f"review_pending={summary.review_pending}, rejected={summary.rejected}, "
         f"failed={summary.failed} -> {summary.report_md_path}"
     )
     return 0 if summary.automatic_gate != "BLOCKED" else 1
+
+  if args.command == "apply-review":
+    res = apply_human_review_and_masks(
+        args.run_dir,
+        review_json_path=args.review_json,
+        masks_dir=args.masks_dir,
+    )
+    print(
+        f"[apply-review] DONE | run={res['run_dir']}, masks_applied={res['masks_applied']}, "
+        f"reviews_applied={res['reviews_applied']}, pairs_updated={res['pairs_updated']}, "
+        f"gate={res['automatic_gate']}"
+    )
+    return 0
+
+  if args.command == "finalize-dataset":
+    audit = finalize_dataset_from_run(
+        args.run_dir,
+        args.output_dir,
+        review_json_path=args.review_json,
+        masks_dir=args.masks_dir,
+        skip_apply_review=args.skip_apply_review,
+        copy_files=args.copy_files,
+    )
+    cnt = audit["counts"]
+    print(
+        f"[finalize-dataset] {audit['audit_status']} | accepted={cnt['accepted']}, "
+        f"rejected={cnt['rejected']}, pairs={cnt['complete_pairs']}, "
+        f"reclassified={cnt['reclassified']}, warnings={len(audit['warnings'])} "
+        f"-> {audit['output_dir']}"
+    )
+    return 0
 
   if args.command == "export-manifest":
     df = (

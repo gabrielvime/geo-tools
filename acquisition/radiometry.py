@@ -213,7 +213,15 @@ def verify_cbers_10bit_coding(
         f"RADIOMETRY_UNRESOLVED: CBERS raw values exceed [0, {expected_dn_max}] in "
         f"bands {out_of_range_bands}: {per_band}"
     )
-  return {"expected_dn_max": expected_dn_max, "per_band": per_band, "confirmed": True}
+  mins = [v["min"] for v in per_band.values() if v["min"] is not None]
+  maxs = [v["max"] for v in per_band.values() if v["max"] is not None]
+  return {
+      "expected_dn_max": expected_dn_max,
+      "per_band": per_band,
+      "global_min": min(mins) if mins else None,
+      "global_max": max(maxs) if maxs else None,
+      "confirmed": True,
+  }
 
 
 def check_nodata_limit(

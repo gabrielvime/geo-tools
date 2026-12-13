@@ -16,6 +16,7 @@ import json
 import logging
 import math
 import os
+import shutil
 import threading
 import time
 from dataclasses import dataclass
@@ -77,6 +78,8 @@ class RawAssetRecord:
   source_shape: list[int]
   native_invalid_count: int
   native_pixel_count: int
+  native_dn_min: float | None
+  native_dn_max: float | None
   sha256: str
   bytes_size: int
   read_mode: str
@@ -223,6 +226,32 @@ def resolve_and_archive_stac_item(
   return wrapper, target, checksum, retries
 
 
+def archive_stac_item_dict(
+    *,
+    provider: str,
+    stac_url: str,
+    collection: str,
+    item_dict: dict[str, Any],
+    stac_root: Path,
+) -> tuple[dict[str, Any], Path, str]:
+  """Persists an already-fetched STAC item dict once under `stac_root`."""
+  item_id = str(item_dict["id"])
+  target = stac_root / provider / collection / f"{item_id}.json"
+  wrapper = {
+      "fetched_at_utc": datetime.now(timezone.utc).isoformat(),
+      "source_url": strip_url_credentials(stac_url),
+      "provider": provider,
+      "collection": collection,
+      "item": item_dict,
+  }
+  with _STAC_CACHE_LOCK:
+    if target.is_file():
+      payload = json.loads(target.read_text(encoding="utf-8"))
+      return payload, target, sha256_file(target)
+    checksum = write_strict_json(target, wrapper)
+  return wrapper, target, checksum
+
+
 def compute_native_window_with_halo(
     src: rasterio.DatasetReader,
     aoi_bounds_metric: tuple[float, float, float, float],
@@ -272,7 +301,7 @@ def _record_from_existing_raw(
     source_nbits = int(nbits_raw) if nbits_raw and str(nbits_raw).isdigit() else None
     native_gsd = float(abs(src.res[0])) if src.res else None
 
-  native_invalid = _count_native_invalid(arr, mask, src_nodata)
+  native_invalid, dn_min, dn_max = _native_valid_stats(arr, mask, src_nodata)
   tiff_scale = (
       float(src_scales[0])
       if src_scales and (abs(src_scales[0] - 1.0) > 1e-12 or abs(src_offsets[0]) > 1e-12)
@@ -319,6 +348,8 @@ def _record_from_existing_raw(
       source_shape=[int(arr.shape[0]), int(arr.shape[1])],
       native_invalid_count=native_invalid,
       native_pixel_count=int(arr.size),
+      native_dn_min=dn_min,
+      native_dn_max=dn_max,
       sha256=sha256_file(output_path),
       bytes_size=int(output_path.stat().st_size),
       read_mode="resumed_local_raw",
@@ -339,6 +370,7 @@ def acquire_raw_window(
     max_attempts: int = 3,
     retry_wait_s: float = 60.0,
     reuse_existing: bool = False,
+    fallback_raw_path: Path | None = None,
     log_prefix: str = "",
 ) -> RawAssetRecord:
   """Reads a native-CRS window + halo from a COG/GeoTIFF and writes an unmodified raw GeoTIFF.
@@ -351,6 +383,29 @@ def acquire_raw_window(
   rb = (stac_asset_meta.get("raster:bands") or [{}])[0]
   stac_scale = float(rb["scale"]) if rb.get("scale") is not None else None
   stac_offset = float(rb["offset"]) if rb.get("offset") is not None else None
+
+  if (
+      not output_path.is_file()
+      and fallback_raw_path is not None
+      and fallback_raw_path.is_file()
+  ):
+    try:
+      tmp_copy = output_path.with_suffix(
+          f".{os.getpid()}.{threading.get_ident()}.tif.part"
+      )
+      try:
+        os.link(fallback_raw_path, tmp_copy)
+      except OSError:
+        shutil.copy2(fallback_raw_path, tmp_copy)
+      tmp_copy.replace(output_path)
+      reuse_existing = True
+    except Exception as exc:  # pylint: disable=broad-except
+      logger.warning(
+          "  %s[P03] Could not reuse prior raw %s (%s); will download.",
+          log_prefix,
+          fallback_raw_path,
+          exc,
+      )
 
   if reuse_existing and output_path.is_file():
     try:
@@ -450,7 +505,7 @@ def acquire_raw_window(
         if chk.shape != data.shape or str(chk.dtype) != str(data.dtype):
           raise ValueError(f"ASSET_CORRUPT: reopened shape/dtype mismatch for {asset_key}")
 
-      native_invalid = _count_native_invalid(chk, chk_mask, src_nodata)
+      native_invalid, dn_min, dn_max = _native_valid_stats(chk, chk_mask, src_nodata)
       tiff_scale = (
           float(src_scales[0])
           if src_scales and (abs(src_scales[0] - 1.0) > 1e-12 or abs(src_offsets[0]) > 1e-12)
@@ -511,6 +566,8 @@ def acquire_raw_window(
           source_shape=[int(data.shape[0]), int(data.shape[1])],
           native_invalid_count=native_invalid,
           native_pixel_count=int(data.size),
+          native_dn_min=dn_min,
+          native_dn_max=dn_max,
           sha256=sha256_file(output_path),
           bytes_size=size_bytes,
           read_mode="partial_cog_window",
@@ -533,12 +590,12 @@ def acquire_raw_window(
   raise RuntimeError(f"DOWNLOAD_FAILED: asset '{asset_key}' failed: {last_err}")
 
 
-def _count_native_invalid(
+def _native_valid_stats(
     arr: np.ndarray,
     mask: np.ndarray,
     nodata: Any,
-) -> int:
-  """Counts native invalid pixels (non-finite, mask==0, or equal to explicit nodata)."""
+) -> tuple[int, float | None, float | None]:
+  """Returns `(native_invalid_count, valid_min, valid_max)` on native pixels."""
   valid = (mask > 0)
   if np.issubdtype(arr.dtype, np.floating):
     valid &= np.isfinite(arr)
@@ -548,4 +605,9 @@ def _count_native_invalid(
         valid &= ~np.isnan(arr)
     else:
       valid &= arr != nodata
-  return int(arr.size - np.count_nonzero(valid))
+  valid_count = int(np.count_nonzero(valid))
+  invalid_count = int(arr.size - valid_count)
+  if valid_count == 0:
+    return invalid_count, None, None
+  vals = arr[valid]
+  return invalid_count, float(np.min(vals)), float(np.max(vals))

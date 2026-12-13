@@ -12,6 +12,7 @@ import csv
 import json
 import logging
 import platform
+import shutil
 import subprocess
 import threading
 import time
@@ -28,14 +29,25 @@ import rasterio
 import scipy
 
 from acquisition.config import PilotConfig, sha256_file, write_strict_json
-from acquisition.export import audit_pair_geometry, build_quality_masks, export_and_verify_attempt
+from acquisition.export import (
+    audit_pair_geometry,
+    build_quality_masks,
+    export_and_verify_attempt,
+    load_manual_cloud_shadow_mask,
+    save_gs_before_after_png,
+)
 from acquisition.geometry import (
     align_categorical_band,
     align_continuous_band,
     build_target_grid,
     compute_source_valid_mask,
 )
-from acquisition.pilot import format_attempt_id, plan_pilot, sort_manifest_by_order
+from acquisition.pilot import (
+    format_attempt_id,
+    format_sample_id,
+    plan_pilot,
+    sort_manifest_by_order,
+)
 from acquisition.radiometry import (
     CBERS_BAND_NAMES,
     SENTINEL_BAND_NAMES,
@@ -46,9 +58,12 @@ from acquisition.radiometry import (
     verify_cbers_10bit_coding,
 )
 from acquisition.report import build_pilot_reports
+from acquisition.review_workspace import build_review_workspace, find_manual_mask_for_sample
+from acquisition.screening import screen_rgb_preview, search_alternative_stac_items
 from acquisition.stac_client import (
     RawAssetRecord,
     acquire_raw_window,
+    archive_stac_item_dict,
     inspect_cloud_metadata,
     resolve_and_archive_stac_item,
 )
@@ -384,6 +399,39 @@ def _merge_encoding_entry(
       existing["example_items"].append(item_id)
 
 
+def _index_prior_raw_dirs(reuse_raw_from: Path | None) -> dict[tuple[str, str], Path]:
+  """Maps `(sample_id, stac_item_id)` to existing raw directories from a prior run."""
+  if reuse_raw_from is None or not reuse_raw_from.is_dir():
+    return {}
+  mapping: dict[tuple[str, str], Path] = {}
+  samples_pq = reuse_raw_from / "metadata" / "samples.parquet"
+  if samples_pq.is_file():
+    df = pd.read_parquet(samples_pq)
+    for rec in df.to_dict("records"):
+      sid = str(rec["sample_id"])
+      aid = str(rec["attempt_id"])
+      sensor = str(rec["sensor_id"])
+      iid = str(rec["stac_item_id"])
+      raw_dir = reuse_raw_from / "raw" / sensor / sid / aid
+      if raw_dir.is_dir():
+        mapping[(sid, iid)] = raw_dir
+  return mapping
+
+
+def _seed_stac_cache(reuse_raw_from: Path | None, stac_root: Path) -> None:
+  """Copies cached STAC JSONs from a prior run to avoid redundant catalog GETs."""
+  if reuse_raw_from is None:
+    return
+  src_stac = reuse_raw_from / "stac"
+  if not src_stac.is_dir():
+    return
+  for src_file in src_stac.rglob("*.json"):
+    dst_file = stac_root / src_file.relative_to(src_stac)
+    if not dst_file.is_file():
+      dst_file.parent.mkdir(parents=True, exist_ok=True)
+      shutil.copy2(src_file, dst_file)
+
+
 def _process_single_sample(
     *,
     idx: int,
@@ -395,16 +443,22 @@ def _process_single_sample(
     aoi_bounds_map: dict[str, tuple[float, float, float, float]],
     aoi_block_map: dict[str, str],
     scene_count_map: dict[tuple[str, str], int | None],
+    partner_datetime_map: dict[str, str],
+    prior_raw_map: dict[tuple[str, str], Path],
+    manual_masks_dir: Path | None,
+    screen_previews: bool,
+    enable_substitution: bool,
     resume: bool,
 ) -> _SampleOutcome:
-  """Executes P02–P07 for a single sample (thread-safe and checkpointed)."""
+  """Executes P02–P07 for a single sample (thread-safe, timed per stage, checkpointed)."""
   t0 = time.perf_counter()
   aoi_id = str(rec["aoi_id"])
   sensor_id = str(rec["sensor_id"])
   sample_id = str(rec["sample_id"])
   attempt_id = format_attempt_id(sample_id, 1)
   collection_id = str(rec["collection_id"])
-  stac_item_id = str(rec["stac_item_id"])
+  original_stac_item_id = str(rec["stac_item_id"])
+  stac_item_id = original_stac_item_id
   pair_id = None if pd.isna(rec.get("pair_id")) else str(rec["pair_id"])
   sensor_acq = cfg.acquisition[sensor_id]
   log_prefix = f"[{idx}/{total} {sample_id}] "
@@ -430,6 +484,7 @@ def _process_single_sample(
   max_nodata_frac = float(nodata_cfg["max_fraction"])
   default_max_dist_m = float(nodata_cfg["max_distance_m"])
   max_dist_by_sensor = nodata_cfg.get("max_distance_m_by_sensor") or {}
+  sensor_max_dist_m = float(max_dist_by_sensor.get(sensor_id, default_max_dist_m))
   idw_power = float(nodata_cfg["power"])
   clip_min = float(cfg.preprocessing["radiometry"]["clip_min"])
   clip_max = float(cfg.preprocessing["radiometry"]["clip_max"])
@@ -451,19 +506,27 @@ def _process_single_sample(
       "is_effective_attempt": True,
       "collection_id": collection_id,
       "stac_item_id": stac_item_id,
+      "original_stac_item_id": original_stac_item_id,
+      "scene_substituted": False,
       "acquisition_datetime": str(rec["acquisition_datetime"]),
       "scene_cloud_cover_raw": None,
       "scene_cloud_cover_pct": None,
       "cloud_metadata_status": "missing",
+      "preview_visibility_score": None,
+      "preview_nodata_fraction": None,
+      "preview_bright_fraction": None,
       "attempt_status": "planned",
       "reason_code": None,
       "available_scene_count": scene_count_map.get((aoi_id, sensor_id)),
       "source_encoding_status": "unresolved",
+      "cbers_native_dn_min": None,
+      "cbers_native_dn_max": None,
       "grid_pass": False,
       "raw_integrity_pass": False,
       "nodata_pixel_count": None,
       "nodata_fraction": None,
       "nodata_max_distance_m": None,
+      "nodata_max_distance_limit_m": sensor_max_dist_m,
       "inpaint_applied": None,
       "inpainted_pixel_count": None,
       "inpaint_unfilled_count": None,
@@ -475,13 +538,32 @@ def _process_single_sample(
       "gs_comparison_count": None,
       "cloud_fraction": None,
       "shadow_fraction": None,
+      "cloud_shadow_fraction": None,
+      "numeric_valid_fraction": None,
       "valid_fraction": None,
+      "atmospheric_review_status": "pending",
+      "cloud_shadow_mask_path": None,
+      "cloud_shadow_mask_sha256": None,
+      "manual_cloud_shadow_mask_source": "none",
+      "manual_cloud_shadow_mask_path": None,
+      "manual_cloud_shadow_mask_sha256": None,
+      "mining_mask_source": "negative_zero_auto" if str(rec["class_candidate"]) == "negative" else "pending",
+      "mining_mask_path": None,
+      "mining_mask_sha256": None,
+      "mining_pixel_count": None,
+      "mining_fraction": None,
       "finite_pass": False,
       "range_pass": False,
       "mask_pass": False,
       "target_visibility": "uncertain",
       "candidate_class_review": "pending",
       "review_status": "pending",
+      "t_p02_stac_s": None,
+      "t_p03_download_s": None,
+      "t_p04_align_s": None,
+      "t_p05_radiometry_s": None,
+      "t_p06_nodata_idw_s": None,
+      "t_p07_export_s": None,
       "elapsed_seconds": None,
       "bytes_stored": 0,
       "review_note": "",
@@ -495,6 +577,7 @@ def _process_single_sample(
   image_rel: str | None = None
 
   try:
+    t_p02_start = time.perf_counter()
     logger.info(
         "%sStarting (%s) | item=%s",
         log_prefix,
@@ -522,6 +605,142 @@ def _process_single_sample(
         retry_wait_s=retry_wait_s,
     )
     item_dict = wrapper["item"]
+    aoi_bounds = aoi_bounds_map[aoi_id]
+    asset_cfg = sensor_acq["assets"]
+    prior_raw_dir = prior_raw_map.get((sample_id, stac_item_id))
+
+    # P02b: RGB preview screening & optional alternative scene substitution before heavy download.
+    if screen_previews:
+      preview_dir = run_dir / "previews" / sensor_id / sample_id
+      prev_max_nd = float(cfg.pilot.get("preview_max_nodata_fraction", max_nodata_frac))
+      prev_max_br = float(cfg.pilot.get("preview_max_bright_fraction", 0.25))
+      prev_sz = int(cfg.pilot.get("preview_size_px", 192))
+
+      orig_score = screen_rgb_preview(
+          item_dict=item_dict,
+          sensor_id=sensor_id,
+          asset_cfg=asset_cfg,
+          aoi_bounds_metric=aoi_bounds,
+          aoi_crs=f"EPSG:{epsg}",
+          preview_png_path=preview_dir / f"{stac_item_id}_rgb_preview.png",
+          run_root=run_dir,
+          local_raw_dir=prior_raw_dir,
+          preview_size_px=prev_sz,
+          max_nodata_fraction=prev_max_nd,
+          max_bright_fraction=prev_max_br,
+          retry_wait_s=min(retry_wait_s, 15.0),
+      )
+      best_score = orig_score
+      logger.info(
+          "  %s[P02] RGB preview %s (%s): vis=%.3f, nd=%.2f%%, bright=%.2f%%, haze=%.2f, rec=%s",
+          log_prefix,
+          stac_item_id,
+          orig_score.screening_source,
+          orig_score.visibility_score,
+          100.0 * orig_score.preview_nodata_fraction,
+          100.0 * orig_score.preview_bright_fraction,
+          orig_score.preview_haze_score,
+          orig_score.recommended,
+      )
+
+      if enable_substitution and not orig_score.recommended:
+        partner_dt = partner_datetime_map.get(sample_id)
+        alt_items = search_alternative_stac_items(
+            stac_url=str(sensor_acq["stac_url"]),
+            collection=collection_id,
+            aoi_bounds_metric=aoi_bounds,
+            aoi_crs=f"EPSG:{epsg}",
+            start_date=str(cfg.acquisition["start_date"]),
+            end_exclusive=str(cfg.acquisition["end_exclusive"]),
+            exclude_item_ids={stac_item_id},
+            partner_datetime=partner_dt,
+            max_pair_delta_seconds=int(cfg.acquisition["max_pair_delta_seconds"]),
+            max_candidates=int(cfg.pilot.get("max_alternative_candidates", 4)),
+            timeout_s=timeout_s,
+            max_attempts=max_attempts,
+            retry_wait_s=retry_wait_s,
+        )
+        logger.info(
+            "  %s[P02] Planned scene flagged by RGB screening; testing %d STAC alternatives...",
+            log_prefix,
+            len(alt_items),
+        )
+        best_alt_item = None
+        for alt in alt_items:
+          alt_id = str(alt["id"])
+          alt_score = screen_rgb_preview(
+              item_dict=alt,
+              sensor_id=sensor_id,
+              asset_cfg=asset_cfg,
+              aoi_bounds_metric=aoi_bounds,
+              aoi_crs=f"EPSG:{epsg}",
+              preview_png_path=preview_dir / f"{alt_id}_rgb_preview.png",
+              run_root=run_dir,
+              local_raw_dir=prior_raw_map.get((sample_id, alt_id)),
+              preview_size_px=prev_sz,
+              max_nodata_fraction=prev_max_nd,
+              max_bright_fraction=prev_max_br,
+              retry_wait_s=min(retry_wait_s, 15.0),
+          )
+          logger.info(
+              "    %s[P02] Alt %s: vis=%.3f, nd=%.2f%%, bright=%.2f%%, haze=%.2f, rec=%s",
+              log_prefix,
+              alt_id,
+              alt_score.visibility_score,
+              100.0 * alt_score.preview_nodata_fraction,
+              100.0 * alt_score.preview_bright_fraction,
+              alt_score.preview_haze_score,
+              alt_score.recommended,
+          )
+          improves_nodata = (
+              orig_score.preview_nodata_fraction > prev_max_nd
+              and alt_score.preview_nodata_fraction <= prev_max_nd
+          )
+          improves_vis = (
+              alt_score.preview_nodata_fraction <= prev_max_nd
+              and alt_score.visibility_score > best_score.visibility_score + 0.05
+          )
+          if improves_nodata or improves_vis:
+            best_score = alt_score
+            best_alt_item = alt
+
+        if best_alt_item is not None:
+          stac_item_id = str(best_alt_item["id"])
+          wrapper, stac_path, stac_sha = archive_stac_item_dict(
+              provider=str(sensor_acq["provider"]),
+              stac_url=str(sensor_acq["stac_url"]),
+              collection=collection_id,
+              item_dict=best_alt_item,
+              stac_root=stac_root,
+          )
+          item_dict = wrapper["item"]
+          prior_raw_dir = prior_raw_map.get((sample_id, stac_item_id))
+          row_out["stac_item_id"] = stac_item_id
+          row_out["scene_substituted"] = True
+          new_dt = (item_dict.get("properties") or {}).get("datetime")
+          if new_dt:
+            row_out["acquisition_datetime"] = str(new_dt)
+          row_out["review_note"] = (
+              f"Substituted {original_stac_item_id} (vis={orig_score.visibility_score:.2f}, "
+              f"nd={100*orig_score.preview_nodata_fraction:.1f}%) -> {stac_item_id} "
+              f"(vis={best_score.visibility_score:.2f}, nd={100*best_score.preview_nodata_fraction:.1f}%)."
+          )
+          logger.info("  %s[P02] SUBSTITUTED scene: %s -> %s", log_prefix, original_stac_item_id, stac_item_id)
+          audit.log(
+              stage="P02",
+              event_type="scene_substituted",
+              aoi_id=aoi_id,
+              sample_id=sample_id,
+              attempt_id=attempt_id,
+              old_value=original_stac_item_id,
+              new_value=stac_item_id,
+              message=row_out["review_note"],
+          )
+
+      row_out["preview_visibility_score"] = best_score.visibility_score
+      row_out["preview_nodata_fraction"] = best_score.preview_nodata_fraction
+      row_out["preview_bright_fraction"] = best_score.preview_bright_fraction
+
     props = item_dict.get("properties") or {}
     cloud_info = inspect_cloud_metadata(props)
     row_out["scene_cloud_cover_raw"] = cloud_info.scene_cloud_cover_raw
@@ -547,16 +766,16 @@ def _process_single_sample(
         "scene_cloud_cover_pct": cloud_info.scene_cloud_cover_pct,
         "cloud_metadata_status": cloud_info.cloud_metadata_status,
         "cloud_property": cloud_info.cloud_property,
-        "candidate_rank": 1,
+        "candidate_rank": 2 if row_out["scene_substituted"] else 1,
         "stac_json_path": stac_path.relative_to(run_dir).as_posix(),
         "stac_sha256": stac_sha,
         "http_retries": retries,
     }
+    row_out["t_p02_stac_s"] = round(time.perf_counter() - t_p02_start, 3)
 
-    # P03: Download raw windowed assets + 4-px native halo.
+    # P03: Download raw windowed assets + 4-px native halo (or reuse from prior run / resume).
+    t_p03_start = time.perf_counter()
     assets_map = item_dict.get("assets") or {}
-    asset_cfg = sensor_acq["assets"]
-    aoi_bounds = aoi_bounds_map[aoi_id]
     raw_dir = run_dir / "raw" / sensor_id / sample_id / attempt_id
 
     raw_records: dict[str, RawAssetRecord] = {}
@@ -565,6 +784,7 @@ def _process_single_sample(
         if logical_name == "scl":
           continue  # SCL missing is recorded as unknown quality, not radiometric NoData (§6).
         raise KeyError(f"ASSET_MISSING: {stac_item_id} missing asset '{stac_key}'.")
+      fallback_raw = (prior_raw_dir / f"{stac_key}.tif") if prior_raw_dir is not None else None
       raw_records[logical_name] = acquire_raw_window(
           href=assets_map[stac_key]["href"],
           asset_key=stac_key,
@@ -578,9 +798,11 @@ def _process_single_sample(
           max_attempts=max_attempts,
           retry_wait_s=retry_wait_s,
           reuse_existing=resume,
+          fallback_raw_path=fallback_raw,
           log_prefix=log_prefix,
       )
     row_out["raw_integrity_pass"] = True
+    row_out["t_p03_download_s"] = round(time.perf_counter() - t_p03_start, 3)
     audit.log(
         stage="P03",
         event_type="state_transition",
@@ -591,7 +813,7 @@ def _process_single_sample(
         new_value="processing",
     )
 
-    # P04 & P05: Align, decode, fuse / compute N union.
+    # P04 & P05: Align, decode, fuse / compute N union (timed separately).
     logger.info(
         "  %s[P04-P05] Aligning to EPSG:%d and running %s radiometry...",
         log_prefix,
@@ -612,8 +834,12 @@ def _process_single_sample(
     scl_aligned_arr: np.ndarray | None = None
     scl_aligned_support: np.ndarray | None = None
     band_meta_by_name: dict[str, dict[str, Any]] = {}
+    cbers_ms_before_gs: np.ndarray | None = None
+    cbers_pan_aligned: np.ndarray | None = None
+    cbers_gs_stats: dict[str, Any] | None = None
 
     if sensor_id == "cbers":
+      t_p04_start = time.perf_counter()
       cbers_order = ("red", "green", "blue", "nir")
       raw_arrays: dict[str, np.ndarray] = {}
       raw_valids: dict[str, np.ndarray] = {}
@@ -630,8 +856,10 @@ def _process_single_sample(
           )
           raw_meta_geo[lname] = (src.transform, src.crs)
 
-      verify_cbers_10bit_coding(raw_arrays, raw_valids, expected_dn_max=cbers_dn_max)
+      dn_summary = verify_cbers_10bit_coding(raw_arrays, raw_valids, expected_dn_max=cbers_dn_max)
       row_out["source_encoding_status"] = "confirmed_10bit_dn"
+      row_out["cbers_native_dn_min"] = dn_summary.get("global_min")
+      row_out["cbers_native_dn_max"] = dn_summary.get("global_max")
 
       aligned_ms = []
       valid_union_ok = np.ones((dst_grid.height, dst_grid.width), dtype=bool)
@@ -671,9 +899,10 @@ def _process_single_sample(
           conservative_support=conservative,
       )
       valid_union_ok &= pan_ab.valid_mask
+      pan_rrec = raw_records["pan"]
       encoding_entries.append(
           _build_encoding_entry(
-              sensor_id, "PAN", raw_records["pan"], None, None, stac_item_id
+              sensor_id, "PAN", pan_rrec, None, None, stac_item_id
           )
       )
 
@@ -701,30 +930,41 @@ def _process_single_sample(
         )
         ref_8m_bands.append(ab8.data)
         ref_8m_ok &= ab8.valid_mask
+      row_out["t_p04_align_s"] = round(time.perf_counter() - t_p04_start, 3)
 
+      # P05: Gram-Schmidt Mode 1 fusion (preserved untouched) + audit.
+      t_p05_start = time.perf_counter()
       n_mask_hw = ~valid_union_ok
       gs_weights = tuple(float(w) for w in cfg.preprocessing["cbers"]["gs"]["weights"])
+      ms_stack = np.stack(aligned_ms, axis=0)
+      cbers_ms_before_gs = ms_stack
+      cbers_pan_aligned = pan_ab.data
       pre_fill_chw, gs_stats = fuse_cbers_and_audit(
-          ms_aligned_chw=np.stack(aligned_ms, axis=0),
+          ms_aligned_chw=ms_stack,
           pan_aligned_hw=pan_ab.data,
           common_valid_k=valid_union_ok,
           ref_8m_chw=np.stack(ref_8m_bands, axis=0),
           ref_8m_valid_hw=ref_8m_ok,
           weights=gs_weights,
       )
+      cbers_gs_stats = gs_stats
       row_out["gs_inverse_max_abs_error"] = gs_stats["gs_inverse_max_abs_error"]
       row_out["gs_equivalence_max_abs_error"] = gs_stats["gs_equivalence_max_abs_error"]
       row_out["sam_mean_deg"] = gs_stats["sam_mean_deg"]
       row_out["ergas"] = gs_stats["ergas"]
       row_out["gs_comparison_count"] = gs_stats["gs_comparison_count"]
+      row_out["t_p05_radiometry_s"] = round(time.perf_counter() - t_p05_start, 3)
       band_names = CBERS_BAND_NAMES
     else:
+      t_p04_acc = 0.0
+      t_p05_acc = 0.0
       s2_order = ("red", "green", "blue", "nir", "swir16", "swir22")
       aligned_s2 = []
       valid_union_ok = np.ones((dst_grid.height, dst_grid.width), dtype=bool)
 
       for b_idx, lname in enumerate(s2_order):
         rrec = raw_records[lname]
+        t_rad = time.perf_counter()
         enc = resolve_sentinel_encoding(
             stac_scale=rrec.stac_scale,
             stac_offset=rrec.stac_offset,
@@ -741,9 +981,14 @@ def _process_single_sample(
           )
           tr, crs = src.transform, src.crs
         refl64, _, _ = decode_sentinel_band_float64(arr, s_valid, enc)
+        t_p05_acc += time.perf_counter() - t_rad
+
+        t_aln = time.perf_counter()
         ab = align_continuous_band(
             refl64, s_valid, tr, crs, dst_grid, conservative_support=conservative
         )
+        t_p04_acc += time.perf_counter() - t_aln
+
         aligned_s2.append(ab.data)
         valid_union_ok &= ab.valid_mask
         bname = SENTINEL_BAND_NAMES[b_idx]
@@ -761,6 +1006,7 @@ def _process_single_sample(
 
       row_out["source_encoding_status"] = "resolved_asset_scale_offset"
       if "scl" in raw_records:
+        t_aln = time.perf_counter()
         with rasterio.open(run_dir / raw_records["scl"].local_path) as src:
           scl_raw = src.read(1)
           scl_msk = src.read_masks(1)
@@ -770,22 +1016,51 @@ def _process_single_sample(
           )
           scl_aligned_arr = scl_ab.data
           scl_aligned_support = scl_ab.valid_mask
+        t_p04_acc += time.perf_counter() - t_aln
 
+      row_out["t_p04_align_s"] = round(t_p04_acc, 3)
+      row_out["t_p05_radiometry_s"] = round(t_p05_acc, 3)
       n_mask_hw = ~valid_union_ok
       pre_fill_chw = np.stack(aligned_s2, axis=0)
       band_names = SENTINEL_BAND_NAMES
 
-    # Build provisional quality masks first so known clouds/shadows are excluded as IDW donors (§9.2).
+    # Check if user already provided a manual QGIS cloud/shadow mask for this sample.
+    manual_cloud_hw = None
+    manual_shadow_hw = None
+    manual_src = "none"
+    manual_rel = None
+    manual_sha = None
+    if manual_masks_dir is not None:
+      mpath = find_manual_mask_for_sample(sample_id, run_dir=run_dir, masks_dir=manual_masks_dir)
+      if mpath is not None:
+        mc, ms, msrc, msha = load_manual_cloud_shadow_mask(mpath, dst_grid)
+        if msrc != "none":
+          manual_cloud_hw = mc
+          manual_shadow_hw = ms
+          manual_src = msrc
+          manual_sha = msha
+          manual_rel = (
+              mpath.relative_to(run_dir).as_posix()
+              if mpath.is_relative_to(run_dir)
+              else mpath.as_posix()
+          )
+
+    # Build provisional/reviewed quality masks so known clouds/shadows are excluded as IDW donors (§9.2).
     q_masks = build_quality_masks(
         n_mask_hw,
         sensor_id=sensor_id,
         scl_hw=scl_aligned_arr,
         scl_support_hw=scl_aligned_support,
+        manual_cloud_hw=manual_cloud_hw,
+        manual_shadow_hw=manual_shadow_hw,
+        manual_mask_source=manual_src,
+        manual_mask_path=manual_rel,
+        manual_mask_sha256=manual_sha,
     )
     excluded_donors = q_masks.quality_flags_u8 > 0
 
     # P06: NoData fraction gate, deterministic IDW, fixed scaling, and [0, 1] clipping.
-    sensor_max_dist_m = float(max_dist_by_sensor.get(sensor_id, default_max_dist_m))
+    t_p06_start = time.perf_counter()
     logger.info(
         "  %s[P06-P07] Checking NoData (max_frac=%.2f%%, max_dist=%.1fm), IDW, scaling, and exporting...",
         log_prefix,
@@ -805,6 +1080,7 @@ def _process_single_sample(
         clip_min=clip_min,
         clip_max=clip_max,
     )
+    row_out["t_p06_nodata_idw_s"] = round(time.perf_counter() - t_p06_start, 3)
     row_out["nodata_pixel_count"] = fs_res.nodata_pixel_count
     row_out["nodata_fraction"] = fs_res.nodata_fraction
     if fs_res.idw is not None:
@@ -869,7 +1145,8 @@ def _process_single_sample(
       _save_sample_outcome(run_dir, sample_id, outcome)
       return outcome
 
-    # P07: Atomic GeoTIFF export + reopen verification.
+    # P07: Atomic GeoTIFF export + reopen verification + GS before/after visual plate.
+    t_p07_start = time.perf_counter()
     exported = export_and_verify_attempt(
         image_chw_f32=fs_res.image_chw_f32,
         masks=q_masks,
@@ -879,6 +1156,23 @@ def _process_single_sample(
         processed_dir=run_dir / "processed" / sensor_id / sample_id / attempt_id,
         quality_dir=run_dir / "quality" / sensor_id / sample_id / attempt_id,
     )
+    if (
+        sensor_id == "cbers"
+        and cbers_ms_before_gs is not None
+        and cbers_pan_aligned is not None
+        and cbers_gs_stats is not None
+    ):
+      save_gs_before_after_png(
+          sample_id=sample_id,
+          ms_before_chw_unit=np.clip(cbers_ms_before_gs / float(cbers_dn_max), 0.0, 1.0),
+          fused_after_chw_unit=fs_res.image_chw_f32,
+          pan_hw_unit=np.clip(cbers_pan_aligned / float(cbers_dn_max), 0.0, 1.0),
+          valid_hw=~n_mask_hw,
+          gs_stats=cbers_gs_stats,
+          output_png=run_dir / "report" / "gs_comparisons" / f"{sample_id}_gs_before_after.png",
+      )
+    row_out["t_p07_export_s"] = round(time.perf_counter() - t_p07_start, 3)
+
     validity_rel = exported.validity_mask_path.relative_to(run_dir).as_posix()
     image_rel = exported.image_path.relative_to(run_dir).as_posix()
     row_out["grid_pass"] = exported.grid_pass
@@ -887,10 +1181,42 @@ def _process_single_sample(
     row_out["mask_pass"] = exported.mask_pass
     row_out["cloud_fraction"] = q_masks.aoi_cloud_fraction
     row_out["shadow_fraction"] = q_masks.aoi_shadow_fraction
+    row_out["cloud_shadow_fraction"] = q_masks.cloud_shadow_fraction
+    row_out["numeric_valid_fraction"] = q_masks.numeric_valid_fraction
     row_out["valid_fraction"] = q_masks.valid_fraction
+    row_out["atmospheric_review_status"] = q_masks.atmospheric_review_status
+    row_out["cloud_shadow_mask_path"] = exported.cloud_shadow_mask_path.relative_to(run_dir).as_posix()
+    row_out["cloud_shadow_mask_sha256"] = exported.cloud_shadow_mask_sha256
+    row_out["manual_cloud_shadow_mask_source"] = q_masks.manual_mask_source
+    row_out["manual_cloud_shadow_mask_path"] = q_masks.manual_mask_path
+    row_out["manual_cloud_shadow_mask_sha256"] = q_masks.manual_mask_sha256
     row_out["bytes_stored"] = exported.bytes_stored
     row_out["attempt_status"] = "review_pending"
     row_out["elapsed_seconds"] = round(time.perf_counter() - t0, 3)
+
+    if sensor_id == "cbers" and "pan" in raw_records:
+      pan_rec = raw_records["pan"]
+      sample_band_rows.append({
+          "sample_id": sample_id,
+          "attempt_id": attempt_id,
+          "sensor_id": sensor_id,
+          "band_name": "PAN",
+          "source_asset": pan_rec.asset_key,
+          "source_dtype": pan_rec.source_dtype,
+          "source_nbits": pan_rec.source_nbits,
+          "source_nodata": pan_rec.source_nodata,
+          "source_scale": pan_rec.stac_scale if pan_rec.stac_scale is not None else pan_rec.source_scale,
+          "source_offset": pan_rec.stac_offset if pan_rec.stac_offset is not None else pan_rec.source_offset,
+          "applied_scale": None,
+          "applied_offset": None,
+          "encoding_evidence": pan_rec.encoding_evidence,
+          "native_dn_min": pan_rec.native_dn_min,
+          "native_dn_max": pan_rec.native_dn_max,
+          "native_invalid_count": pan_rec.native_invalid_count,
+          "native_pixel_count": pan_rec.native_pixel_count,
+          "aligned_invalid_count": None,
+          "stats_valid_count": None,
+      })
 
     for bs in fs_res.band_stats:
       bm = band_meta_by_name[bs.band_name]
@@ -908,6 +1234,8 @@ def _process_single_sample(
           "applied_scale": bm["applied_scale"],
           "applied_offset": bm["applied_offset"],
           "encoding_evidence": rrec.encoding_evidence,
+          "native_dn_min": rrec.native_dn_min,
+          "native_dn_max": rrec.native_dn_max,
           "native_invalid_count": rrec.native_invalid_count,
           "native_pixel_count": rrec.native_pixel_count,
           "aligned_invalid_count": bm["aligned_invalid_count"],
@@ -915,7 +1243,7 @@ def _process_single_sample(
       })
 
     review_below = float(cfg.pilot["diagnostics"]["valid_fraction_review_below"])
-    if q_masks.valid_fraction < review_below:
+    if q_masks.valid_fraction is not None and q_masks.valid_fraction < review_below:
       sample_issues.append({
           "severity": "WARNING",
           "category": "REVIEW",
@@ -928,6 +1256,11 @@ def _process_single_sample(
           "resolved": False,
       })
 
+    v_msg = (
+        f"valid_fraction={q_masks.valid_fraction:.4f}"
+        if q_masks.valid_fraction is not None
+        else f"valid_fraction=pending(numeric={q_masks.numeric_valid_fraction:.4f})"
+    )
     audit.log(
         stage="P07",
         event_type="state_transition",
@@ -936,15 +1269,21 @@ def _process_single_sample(
         attempt_id=attempt_id,
         old_value="processing",
         new_value="review_pending",
-        message=f"valid_fraction={q_masks.valid_fraction:.4f}, nodata={fs_res.nodata_fraction:.5f}",
+        message=f"{v_msg}, nodata={fs_res.nodata_fraction:.5f}",
+    )
+    v_log = (
+        f"V={100.0 * q_masks.valid_fraction:.2f}%"
+        if q_masks.valid_fraction is not None
+        else f"V=pending(num={100.0 * q_masks.numeric_valid_fraction:.2f}%)"
     )
     logger.info(
-        "%sreview_pending -> %s (N=%.4f%%, V=%.2f%%, %.1fs)",
+        "%sreview_pending -> %s (N=%.4f%%, %s, %.1fs [dl=%.1fs])",
         log_prefix,
         exported.image_path.name,
         100.0 * fs_res.nodata_fraction,
-        100.0 * q_masks.valid_fraction,
+        v_log,
         row_out["elapsed_seconds"],
+        row_out["t_p03_download_s"] or 0.0,
     )
   except Exception as exc:  # pylint: disable=broad-except
     reason, category = _classify_error(exc)
@@ -1001,25 +1340,31 @@ def run_pilot_pipeline(
     acquisition_order: str | None = None,
     workers: int | None = None,
     resume: bool = False,
+    reuse_raw_from: Path | None = None,
+    manual_masks_dir: Path | None = None,
+    tests_results: list[dict[str, Any]] | None = None,
+    screen_previews: bool | None = None,
+    enable_substitution: bool | None = None,
+    full_dataset: bool = False,
+    sensor_filter: str | None = None,
 ) -> PilotRunSummary:
-  """Executes P01–P08 for the 26 AOI / 32 image pilot in an isolated run directory.
-
-  Args:
-    cfg: Validated PilotConfig (read-only inventory reference).
-    output_base_dir: Base directory for `<run_id>/` (defaults to `cfg.pilot["output_dir"]`).
-    run_id: Optional explicit run ID (otherwise generated as `<UTC>_<config_hash8>`).
-    plan_only: If True, executes P01 only (`pilot_manifest.parquet`, `pilot_selection.json`).
-    limit: Optional cap on number of pilot rows processed (for smoke tests).
-    acquisition_order: Optional preset or comma-separated `sensor:split` priority rules.
-    workers: Number of concurrent image acquisitions (defaults to config, typically 1).
-    resume: If True, resumes an interrupted run (specified by `run_id` or the latest
-      existing run) preserving already-completed images and reusing valid raw cutouts.
-  """
+  """Executes P01–P08 for the pilot (32 images) or full dataset (`full_dataset=True`)."""
   effective_workers = int(
       workers if workers is not None else cfg.pilot.get("max_concurrent_acquisitions", 1)
   )
   if effective_workers < 1:
     raise ValueError(f"workers must be >= 1, got {effective_workers}.")
+
+  eff_screen = (
+      bool(screen_previews)
+      if screen_previews is not None
+      else bool(cfg.pilot.get("screen_rgb_previews", True))
+  )
+  eff_subst = (
+      bool(enable_substitution)
+      if enable_substitution is not None
+      else bool(cfg.pilot.get("enable_scene_substitution", True))
+  )
 
   base = (output_base_dir or Path(cfg.pilot["output_dir"])).expanduser().resolve()
   if run_id is not None:
@@ -1042,6 +1387,16 @@ def run_pilot_pipeline(
   run_dir = (base / actual_run_id).expanduser().resolve()
   run_dir.mkdir(parents=True, exist_ok=True)
 
+  prior_run_dir = reuse_raw_from.expanduser().resolve() if reuse_raw_from is not None else None
+  prior_raw_map = _index_prior_raw_dirs(prior_run_dir)
+  if prior_run_dir is not None:
+    _seed_stac_cache(prior_run_dir, run_dir / "stac")
+    logger.info(
+        "[P01] Reusing STAC cache & %d raw sample directories from %s",
+        len(prior_raw_map),
+        prior_run_dir,
+    )
+
   code_rev = _code_revision()
   manifest_sha = sha256_file(cfg.acquisition_manifest_parquet)
   if not (resume and (run_dir / "config_snapshot.yaml").is_file()):
@@ -1049,29 +1404,91 @@ def run_pilot_pipeline(
   _write_run_metadata(run_dir, actual_run_id, cfg, manifest_sha, code_rev)
   audit = _AuditLogger(run_dir / "metadata" / "audit_log.csv", actual_run_id)
 
-  # P01: Load existing pilot plan on resume, or generate reproducible selection.
+  # P01: Load existing plan on resume, or build pilot / full-dataset manifest.
   avail_df = (
       pd.read_parquet(cfg.availability_parquet)
       if cfg.availability_parquet.is_file()
       else None
   )
+  full_manifest_all = pd.read_parquet(cfg.acquisition_manifest_parquet)
+  normalized_sensor = sensor_filter.strip().lower() if sensor_filter else None
+  if normalized_sensor not in (None, "cbers", "sentinel"):
+    raise ValueError(
+        f"Invalid sensor_filter={sensor_filter!r}; expected 'cbers', 'sentinel', or None."
+    )
+
   existing_manifest = run_dir / "pilot_manifest.parquet"
   existing_selection = run_dir / "pilot_selection.json"
   if resume and existing_manifest.is_file() and existing_selection.is_file():
-    logger.info("[P01] Resuming pilot run %s -> %s", actual_run_id, run_dir)
+    logger.info("[P01] Resuming run %s -> %s", actual_run_id, run_dir)
     pilot_df = pd.read_parquet(existing_manifest)
     selection_metadata = json.loads(existing_selection.read_text(encoding="utf-8"))
+    if normalized_sensor is not None:
+      pilot_df = pilot_df[
+          pilot_df["sensor_id"].astype(str).str.lower() == normalized_sensor
+      ].copy()
+      selection_metadata["planned_images"] = len(pilot_df)
     audit.log(
         stage="P01",
         event_type="pilot_resumed",
         message=f"Resumed run with {len(pilot_df)} planned images (workers={effective_workers}).",
     )
+  elif full_dataset:
+    logger.info(
+        "[P01] Planning FULL dataset run %s (sensor=%s) -> %s",
+        actual_run_id,
+        normalized_sensor or "all",
+        run_dir,
+    )
+    pilot_df = full_manifest_all.copy()
+    if normalized_sensor is not None:
+      pilot_df = pilot_df[
+          pilot_df["sensor_id"].astype(str).str.lower() == normalized_sensor
+      ].copy()
+    pilot_df["sample_id"] = [
+        format_sample_id(s, a)
+        for s, a in zip(pilot_df["sensor_id"], pilot_df["aoi_id"])
+    ]
+    pilot_df["pilot_stratum"] = [
+        f"full_{s}_{sp}" for s, sp in zip(pilot_df["sensor_id"], pilot_df["split"])
+    ]
+    selection_metadata = {
+        "mode": "full_dataset",
+        "sensor_filter": normalized_sensor,
+        "seed": int(cfg.pilot["seed"]),
+        "planned_aois": int(pilot_df["aoi_id"].nunique()),
+        "planned_images": int(len(pilot_df)),
+        "distinct_stac_items": int(pilot_df["stac_item_id"].nunique()),
+        "case_coverage": [],
+    }
+    pilot_df.to_parquet(existing_manifest, index=False)
+    write_strict_json(existing_selection, selection_metadata)
+    logger.info(
+        "[P01] Queued FULL dataset: %d AOIs / %d images (%d distinct STAC items).",
+        selection_metadata["planned_aois"],
+        len(pilot_df),
+        selection_metadata["distinct_stac_items"],
+    )
+    audit.log(
+        stage="P01",
+        event_type="full_dataset_planned",
+        message=(
+            f"Full dataset (sensor={normalized_sensor or 'all'}): "
+            f"{selection_metadata['planned_aois']} AOIs / {len(pilot_df)} images."
+        ),
+    )
   else:
     logger.info("[P01] Planning pilot run %s -> %s", actual_run_id, run_dir)
-    full_manifest = pd.read_parquet(cfg.acquisition_manifest_parquet)
-    plan_res = plan_pilot(full_manifest, avail_df, seed=int(cfg.pilot["seed"]))
+    plan_res = plan_pilot(full_manifest_all, avail_df, seed=int(cfg.pilot["seed"]))
     pilot_df = plan_res.pilot_manifest_df
     selection_metadata = plan_res.selection_metadata
+    if normalized_sensor is not None:
+      pilot_df = pilot_df[
+          pilot_df["sensor_id"].astype(str).str.lower() == normalized_sensor
+      ].copy()
+      selection_metadata["planned_aois"] = int(pilot_df["aoi_id"].nunique())
+      selection_metadata["planned_images"] = int(len(pilot_df))
+      selection_metadata["distinct_stac_items"] = int(pilot_df["stac_item_id"].nunique())
     pilot_df.to_parquet(existing_manifest, index=False)
     write_strict_json(existing_selection, selection_metadata)
     logger.info(
@@ -1085,6 +1502,14 @@ def run_pilot_pipeline(
         event_type="pilot_planned",
         message=f"Selected {selection_metadata['planned_aois']} AOIs / {len(pilot_df)} images.",
     )
+
+  nodata_policy = {
+      "max_fraction": float(cfg.preprocessing["nodata"]["max_fraction"]),
+      "max_distance_m_by_sensor": dict(
+          cfg.preprocessing["nodata"].get("max_distance_m_by_sensor")
+          or {"cbers": 20.0, "sentinel": 10.0}
+      ),
+  }
 
   if plan_only:
     report = build_pilot_reports(
@@ -1101,6 +1526,8 @@ def run_pilot_pipeline(
         cloud_audit=[],
         encoding_variants=[],
         issues=[],
+        tests_results=tests_results,
+        nodata_policy=nodata_policy,
     )
     return PilotRunSummary(
         run_id=actual_run_id,
@@ -1134,6 +1561,21 @@ def run_pilot_pipeline(
           int(r["sentinel_scene_count"]) if pd.notna(r.get("sentinel_scene_count")) else None
       )
 
+  # Map each paired sample_id to its partner's acquisition datetime from the full manifest
+  # so <= 7d substitution constraints hold even when running one sensor per terminal window.
+  partner_datetime_map: dict[str, str] = {}
+  paired_source = full_manifest_all.copy()
+  paired_source["sample_id"] = [
+      format_sample_id(s, a)
+      for s, a in zip(paired_source["sensor_id"], paired_source["aoi_id"])
+  ]
+  for pid, grp in paired_source[paired_source["pair_id"].notna()].groupby("pair_id"):
+    del pid
+    g_recs = grp.to_dict("records")
+    if len(g_recs) == 2:
+      partner_datetime_map[str(g_recs[0]["sample_id"])] = str(g_recs[1]["acquisition_datetime"])
+      partner_datetime_map[str(g_recs[1]["sample_id"])] = str(g_recs[0]["acquisition_datetime"])
+
   effective_order = acquisition_order or str(
       cfg.pilot.get("acquisition_order", "sentinel-train-first")
   )
@@ -1142,12 +1584,13 @@ def run_pilot_pipeline(
   records = work_df.to_dict("records")
   total = len(records)
   logger.info(
-      "[P01] Acquisition order='%s' (%d images queued, workers=%d, resume=%s, retry_wait=%ss).",
+      "[P01] Acquisition order='%s' (%d images queued, workers=%d, resume=%s, screen=%s, subst=%s).",
       effective_order,
       total,
       effective_workers,
       resume,
-      cfg.pilot.get("http_retry_wait_s", 60),
+      eff_screen,
+      eff_subst,
   )
 
   outcomes_by_idx: dict[int, _SampleOutcome] = {}
@@ -1163,6 +1606,11 @@ def run_pilot_pipeline(
           aoi_bounds_map=aoi_bounds_map,
           aoi_block_map=aoi_block_map,
           scene_count_map=scene_count_map,
+          partner_datetime_map=partner_datetime_map,
+          prior_raw_map=prior_raw_map,
+          manual_masks_dir=manual_masks_dir,
+          screen_previews=eff_screen,
+          enable_substitution=eff_subst,
           resume=resume,
       )
   else:
@@ -1179,6 +1627,11 @@ def run_pilot_pipeline(
               aoi_bounds_map=aoi_bounds_map,
               aoi_block_map=aoi_block_map,
               scene_count_map=scene_count_map,
+              partner_datetime_map=partner_datetime_map,
+              prior_raw_map=prior_raw_map,
+              manual_masks_dir=manual_masks_dir,
+              screen_previews=eff_screen,
+              enable_substitution=eff_subst,
               resume=resume,
           ): idx
           for idx, rec in enumerate(records, start=1)
@@ -1195,6 +1648,7 @@ def run_pilot_pipeline(
   encoding_tracker: dict[tuple[Any, ...], dict[str, Any]] = {}
   cloud_tracker: dict[tuple[str, str | None, str], list[Any]] = {}
   attempt_validity_paths: dict[str, Path] = {}
+  attempt_image_paths: dict[str, Path] = {}
   resumed_count = 0
 
   for idx in range(1, total + 1):
@@ -1213,10 +1667,11 @@ def run_pilot_pipeline(
       ).append((ce["stac_item_id"], ce["scene_cloud_cover_raw"]))
     for enc_entry in out.encoding_entries:
       _merge_encoding_entry(encoding_tracker, enc_entry)
+    sid_str = str(out.row_out["sample_id"])
     if out.validity_mask_rel:
-      attempt_validity_paths[str(out.row_out["sample_id"])] = (
-          run_dir / out.validity_mask_rel
-      )
+      attempt_validity_paths[sid_str] = run_dir / out.validity_mask_rel
+    if out.image_rel:
+      attempt_image_paths[sid_str] = run_dir / out.image_rel
 
   if resume:
     logger.info(
@@ -1225,9 +1680,10 @@ def run_pilot_pipeline(
         total - resumed_count,
     )
 
-  # Pair geometry diagnostics (§11).
+  # Pair geometry & residual coregistration diagnostics (§11).
   pair_rows: list[dict[str, Any]] = []
   max_delta_s = int(cfg.acquisition["max_pair_delta_seconds"])
+  geom_warn_m = float(cfg.pilot["diagnostics"]["geometric_residual_review_above_m"])
   paired_ids = sorted({str(r["pair_id"]) for r in sample_rows if r.get("pair_id")})
   for pid in paired_ids:
     p_entries = [r for r in sample_rows if r.get("pair_id") == pid]
@@ -1235,23 +1691,40 @@ def run_pilot_pipeline(
     s_row = next((r for r in p_entries if r["sensor_id"] == "sentinel"), None)
     if c_row is None or s_row is None:
       continue
-    pair_rows.append(
-        audit_pair_geometry(
-            pair_id=pid,
-            aoi_id=str(c_row["aoi_id"]),
-            group_id=str(c_row["group_id"]),
-            class_candidate=str(c_row["class_candidate"]),
-            cbers_sample_id=str(c_row["sample_id"]),
-            sentinel_sample_id=str(s_row["sample_id"]),
-            cbers_attempt_id=str(c_row["attempt_id"]),
-            sentinel_attempt_id=str(s_row["attempt_id"]),
-            cbers_datetime=str(c_row["acquisition_datetime"]),
-            sentinel_datetime=str(s_row["acquisition_datetime"]),
-            cbers_validity_path=attempt_validity_paths.get(str(c_row["sample_id"])),
-            sentinel_validity_path=attempt_validity_paths.get(str(s_row["sample_id"])),
-            max_pair_delta_seconds=max_delta_s,
-        )
+    pr = audit_pair_geometry(
+        pair_id=pid,
+        aoi_id=str(c_row["aoi_id"]),
+        group_id=str(c_row["group_id"]),
+        class_candidate=str(c_row["class_candidate"]),
+        cbers_sample_id=str(c_row["sample_id"]),
+        sentinel_sample_id=str(s_row["sample_id"]),
+        cbers_attempt_id=str(c_row["attempt_id"]),
+        sentinel_attempt_id=str(s_row["attempt_id"]),
+        cbers_datetime=str(c_row["acquisition_datetime"]),
+        sentinel_datetime=str(s_row["acquisition_datetime"]),
+        cbers_validity_path=attempt_validity_paths.get(str(c_row["sample_id"])),
+        sentinel_validity_path=attempt_validity_paths.get(str(s_row["sample_id"])),
+        cbers_image_path=attempt_image_paths.get(str(c_row["sample_id"])),
+        sentinel_image_path=attempt_image_paths.get(str(s_row["sample_id"])),
+        max_pair_delta_seconds=max_delta_s,
     )
+    pair_rows.append(pr)
+    rmse_val = pr.get("coregistration_rmse_m")
+    if rmse_val is not None and float(rmse_val) > geom_warn_m:
+      issues.append({
+          "severity": "WARNING",
+          "category": "REVIEW",
+          "reason_code": "GEOMETRIC_RESIDUAL_HIGH",
+          "sample_id": str(c_row["sample_id"]),
+          "attempt_id": str(c_row["attempt_id"]),
+          "pair_id": pid,
+          "evidence": (
+              f"dx={pr.get('shift_dx_m')}m, dy={pr.get('shift_dy_m')}m, "
+              f"rmse={rmse_val}m > {geom_warn_m}m"
+          ),
+          "recommended_action": "Inspect pair alignment visually in review_workspace.",
+          "resolved": False,
+      })
 
   # Persist structured Parquet tables (§13).
   meta_dir = run_dir / "metadata"
@@ -1276,8 +1749,8 @@ def run_pilot_pipeline(
   ]
   encoding_variants = list(encoding_tracker.values())
 
-  # P08: Generate compact report package and automatic gate.
-  logger.info("[P08] Building pilot reports and visual_review.pdf...")
+  # P08: Generate compact report package, visual PDF, and interactive review workspace.
+  logger.info("[P08] Building pilot reports, visual_review.pdf, and review_workspace...")
   report = build_pilot_reports(
       run_id=actual_run_id,
       run_dir=run_dir,
@@ -1292,6 +1765,15 @@ def run_pilot_pipeline(
       cloud_audit=cloud_audit,
       encoding_variants=encoding_variants,
       issues=issues,
+      tests_results=tests_results,
+      nodata_policy=nodata_policy,
+  )
+  build_review_workspace(
+      run_dir=run_dir,
+      sample_rows=sample_rows,
+      pair_rows=pair_rows,
+      aoi_bounds_map=aoi_bounds_map,
+      epsg=int(cfg.preprocessing["grid"]["epsg"]),
   )
 
   return PilotRunSummary(
