@@ -54,6 +54,39 @@ class WebTileRunSummary:
   manifest_csv_path: Path
 
 
+def _draw_polygon_outline(
+    rgb_chw: np.ndarray,
+    shape_gdf: gpd.GeoDataFrame,
+    *,
+    transform: Any,
+    crs: str,
+    color: tuple[int, int, int] = (255, 0, 0),
+    line_width_px: int = 5,
+) -> np.ndarray:
+  """Overlays polygon boundaries onto a CHW uint8 RGB array."""
+  from rasterio.features import rasterize  # pylint: disable=import-outside-toplevel
+
+  aligned = shape_gdf.to_crs(crs) if shape_gdf.crs is not None else shape_gdf
+  boundaries = aligned.geometry.boundary
+  if line_width_px > 1:
+    boundaries = boundaries.buffer(line_width_px * abs(transform.a))
+
+  mask = rasterize(
+      shapes=boundaries,
+      out_shape=(rgb_chw.shape[1], rgb_chw.shape[2]),
+      transform=transform,
+      fill=0,
+      default_value=1,
+      dtype=np.uint8,
+      all_touched=True,
+  ) > 0
+
+  out = rgb_chw.copy()
+  for idx, channel_val in enumerate(color):
+    out[idx, mask] = channel_val
+  return out
+
+
 def _write_geotiff_atomic(
     path: Path,
     array_chw: np.ndarray,
@@ -351,16 +384,12 @@ def run_webtiles_pipeline(
 
       rgb_u8 = mosaic.rgb_chw_u8
       if cfg.export.draw_polygon and aoi_id in geom_by_aoi:
-        from shape import shape_tools  # pylint: disable=import-outside-toplevel
-
-        hwc = np.transpose(rgb_u8, (1, 2, 0)).copy()
-        drawn = shape_tools.draw(
-            image=hwc,
-            shape=geom_by_aoi[aoi_id],
+        rgb_u8 = _draw_polygon_outline(
+            rgb_u8,
+            geom_by_aoi[aoi_id],
             transform=from_bounds(*bounds, cfg.grid.width_px, cfg.grid.height_px),
             crs=cfg.grid.crs,
         )
-        rgb_u8 = np.transpose(drawn, (2, 0, 1))
 
       if cfg.export.dtype == "float32":
         out_arr = (rgb_u8.astype(np.float32) / 255.0).clip(0.0, 1.0)

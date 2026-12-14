@@ -227,8 +227,8 @@ def test_webtiles_end_to_end_pipeline_cache_resume_and_review_integration(
   assert "QgsMultiBandColorRenderer(provider, 1, 2, 3)" in src_py
 
 
-def test_legacy_imagery_web_tiles_supports_google_bing_osm(tmp_path: Path, monkeypatch) -> None:
-  from imagery import web_tiles
+def test_webtiles_client_supports_google_bing_osm_direct(tmp_path: Path, monkeypatch) -> None:
+  from webtiles.client import fetch_aoi_mosaic
 
   tile_bytes = _make_png_tile((120, 140, 160))
 
@@ -238,21 +238,16 @@ def test_legacy_imagery_web_tiles_supports_google_bing_osm(tmp_path: Path, monke
     headers: dict[str, str] = {}
 
   monkeypatch.setattr("webtiles.client.requests.Session.get", lambda *a, **kw: _FakeResp())
-  gdf = gpd.GeoDataFrame(
-      [{"geometry": box(-6_500_000, -900_000, -6_498_000, -898_000)}],
-      crs="EPSG:3857",
-  )
+  bounds = (-6_500_000.0, -900_000.0, -6_498_000.0, -898_000.0)
   for src in ("google", "bing", "osm"):
-    files = web_tiles.fetch_web_tiles(
-        gdf,
-        f"test_{src}",
-        src,
-        output_dir=tmp_path / src,
-        zoom=14,
-        resolution=128,
-        draw_polygon=False,
+    prov_cfg = WebTileProviderConfig(provider_id=src, zoom=14)
+    mosaic = fetch_aoi_mosaic(
+        provider_cfg=prov_cfg,
+        aoi_bounds=bounds,
+        target_crs="EPSG:3857",
+        width_px=128,
+        height_px=128,
+        cache_dir=tmp_path / src,
     )
-    assert len(files) >= 1
-    assert files[0].is_file()
-    with rasterio.open(files[0]) as ds:
-      assert ds.count == 3 and ds.width == 128 and ds.height == 128
+    assert mosaic.rgb_chw_u8.shape == (3, 128, 128)
+    assert mosaic.nodata_fraction == 0.0

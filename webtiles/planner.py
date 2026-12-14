@@ -108,6 +108,34 @@ def _load_aois_from_inventory_gpkg(cfg: WebTileDatasetConfig) -> gpd.GeoDataFram
   return gpd.GeoDataFrame(pd.concat(frames, ignore_index=True), crs=frames[0].crs)
 
 
+def _subdivide_geometries(
+    gdf: gpd.GeoDataFrame,
+    *,
+    crs: str = "EPSG:3857",
+    tile_size_m: float = 1024.0,
+    overlap_m: float = 51.2,
+) -> list[gpd.GeoDataFrame]:
+  """Subdivides large polygons into intersecting square tiles in `crs`."""
+  import numpy as np  # pylint: disable=import-outside-toplevel
+  from shapely.geometry import box  # pylint: disable=import-outside-toplevel
+  from shapely.ops import unary_union  # pylint: disable=import-outside-toplevel
+
+  if overlap_m >= tile_size_m:
+    raise ValueError("overlap_m must be strictly less than tile_size_m.")
+  projected = gdf.to_crs(crs) if str(gdf.crs) != crs else gdf
+  target_geom = unary_union(projected.geometry)
+  minx, miny, maxx, maxy = projected.total_bounds
+  step = tile_size_m - overlap_m
+
+  parts: list[gpd.GeoDataFrame] = []
+  for x in np.arange(minx, maxx, step):
+    for y in np.arange(miny, maxy, step):
+      tile_box = box(x, y, x + tile_size_m, y + tile_size_m)
+      if target_geom.intersects(tile_box):
+        parts.append(gpd.GeoDataFrame({"geometry": [tile_box]}, crs=crs))
+  return parts
+
+
 def _load_aois_from_custom_vector(cfg: WebTileDatasetConfig) -> gpd.GeoDataFrame:
   vec_path = cfg.inventory.aoi_vector_path
   assert vec_path is not None and vec_path.is_file()
@@ -118,10 +146,7 @@ def _load_aois_from_custom_vector(cfg: WebTileDatasetConfig) -> gpd.GeoDataFrame
     gdf = gdf.set_crs(cfg.grid.crs)
 
   if cfg.inventory.subdivide_large_polygons:
-    from shape import shape_tools  # pylint: disable=import-outside-toplevel
-
-    gdf_3857 = gdf.to_crs("EPSG:3857")
-    parts = shape_tools.divide(gdf_3857)
+    parts = _subdivide_geometries(gdf, crs="EPSG:3857")
     rows: list[dict[str, Any]] = []
     stem = vec_path.stem
     for idx, part_gdf in enumerate(parts):

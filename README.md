@@ -6,25 +6,27 @@
 
 ```text
 geo-tools/
-├── inventory/          # Geographic inventory & virtual quadtree grid (EPSG:10857)
+├── inventory/          # Configurable, satellite-agnostic inventory builder, quadtree grid & Hub UI
 ├── sampling/           # Spatial grouping, MILP partitioning, STAC availability (M01–M08)
 ├── acquisition/        # Acquisition, preprocessing, quality & reporting (P01–P08)
 ├── webtiles/           # Configurable XYZ/Quadkey dataset builder (Google, Bing, OSM, custom)
 ├── review/             # Centralized multi-sensor visual review UI, server & PyQGIS launcher
 ├── raster/             # Gram-Schmidt Mode 1 (float64), IDW interpolation, spectral indexes
-├── imagery/            # Legacy STAC & web-tile compatibility wrappers
-├── shape/              # Vector geometry helpers
-├── build_inventory.py  # CLI for inventory construction
+├── build_inventory.py  # CLI for inventory hub, inspection, config generation & builds
 ├── acquire_dataset.py  # CLI for CBERS/Sentinel dataset acquisition and reporting
 ├── acquire_webtiles.py # CLI for Google/Bing/OSM web-tile dataset acquisition
 ├── review_dataset.py   # CLI for centralized review hub (init-config, build, serve, apply)
-├── main.py             # Unified dispatcher (--source inventory|pilot|pilot-plan|webtiles|webtiles-plan)
+├── main.py             # Unified dispatcher (--source inventory|inventory-hub|pilot|pilot-plan|webtiles|webtiles-plan)
 └── tests/              # Automated unit and integration tests (pytest)
 ```
 
 ## Key Capabilities
 
-- **Geographic Inventory (`inventory/`):** Builds `inventory.gpkg` on a non-overlapping `3,840 × 3,840 m` virtual quadtree grid in `EPSG:10857` (SIRGAS 2000 / Brazil Albers).
+- **Configurable & Satellite-Agnostic Inventory (`inventory/`, `build_inventory.py`):**
+  - Supports arbitrary multi-file vector (`.shp`, `.zip`, `.gpkg`, `.geojson`, `.csv`) and raster (`.tif`) sources with polygons, points, lines, or boundaries — completely decoupled from MapBiomas while preserving 100% backward compatibility with the original MapBiomas/IBGE `EPSG:10857` quadtree pipeline.
+  - Configurable target projection (CRS presets or custom EPSG/WKT), AOI spatialization mode (`grid`, `direct_geometry`, `bounding_box`), attribute filtering (`drop` or `tag_excluded`, including external `.txt` ID lists), optional feature dissolve, metadata column selection/renaming, and automatic metadata autofill (IDs, area, WGS 84 centroids, bounds, timestamps, constants, templates).
+  - Flexible organization: unified (`single`), selectable `train`/`val`/`test`, or custom splits (ratio-based or by metadata column) with spatial anti-leakage grouping and optional satellite-agnostic sensor allocation (predefined `cbers`, `sentinel`, `landsat`, `planet`, `google`, `bing`, `osm`, plus custom sensors; proportional, paired test, or all-sensors strategies).
+  - Interactive **Inventory Hub** (`build_inventory.py serve`): local web UI with file browser, metadata/sample inspector, live WGS 84 spatial map preview, YAML config load/save, and one-click export to GeoPackage, Parquet, CSV, and GeoJSON.
 - **Spatial Sampling (`sampling/`):** Forms indivisible L3 geographic groups via Union-Find, partitions splits via MILP (SciPy/HiGHS), checks STAC orbital availability, and exports `acquisition_manifest.parquet`.
 - **Pilot Acquisition & Preprocessing (`acquisition/`, P01–P08):**
   - **P01 (`pilot.py`):** Reproducible 26 AOI / 32 image pilot selection (seed 42, 6 strata, case-coverage tags).
@@ -41,6 +43,21 @@ geo-tools/
   - Built-in XYZ and Quadkey providers for **Google** (`satellite`, `hybrid`, `roadmap`, `terrain`), **Bing** (`aerial`, `aerial_labels`, `road`), **OpenStreetMap** (`standard`, `hot`, `opentopomap`), plus arbitrary custom `url_template` providers.
   - Inventory-driven planning from `sampling_plan.gpkg`, `inventory.gpkg`, or custom shapefiles/GeoPackages with leak-free group-exclusive `train/val/test` splits.
   - Per-provider rate limiting, HTTP 429 retry/backoff, disk tile caching, exact target CRS warping (`EPSG:10857` / `EPSG:3857`), atomic GeoTIFF + quality mask export, `--resume`, and native `geo-tools/review` integration.
+
+## Inventory Hub (`build_inventory.py`)
+
+```bash
+# Launch the interactive Inventory Hub web UI (default http://127.0.0.1:8766/)
+docker compose run --rm geotools \
+  python /app/build_inventory.py serve --workspace /inventory --host 127.0.0.1 --port 8766
+
+# Generate a starter modular YAML config or inspect any shapefile/GeoPackage/GeoTIFF
+docker compose run --rm geotools python /app/build_inventory.py init-config --output /inventory/inventory_config.yaml
+docker compose run --rm geotools python /app/build_inventory.py inspect /inventory/sources/my_polygons.shp
+
+# Build from either modular inventory_config.yaml or legacy MapBiomas config.yaml
+docker compose run --rm geotools python /app/build_inventory.py build --config /inventory/inventory_config.yaml
+```
 
 ## Web-Tile Datasets (`acquire_webtiles.py`)
 

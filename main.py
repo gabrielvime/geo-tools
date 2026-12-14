@@ -16,14 +16,36 @@ def main(argv: Sequence[str] | None = None) -> int:
       "--source",
       type=str,
       required=True,
-      choices=["inventory", "pilot", "pilot-plan", "webtiles", "webtiles-plan"],
-      help="Execution target: inventory, pilot, pilot-plan, webtiles, or webtiles-plan.",
+      choices=[
+          "inventory",
+          "inventory-hub",
+          "pilot",
+          "pilot-plan",
+          "webtiles",
+          "webtiles-plan",
+      ],
+      help=(
+          "Execution target: inventory, inventory-hub, pilot, pilot-plan, "
+          "webtiles, or webtiles-plan."
+      ),
   )
   parser.add_argument(
       "--config",
       type=Path,
-      required=True,
-      help="Path to inventory/config.yaml.",
+      default=None,
+      help="Path to YAML configuration (required for all targets except inventory-hub).",
+  )
+  parser.add_argument(
+      "--host",
+      type=str,
+      default="127.0.0.1",
+      help="Bind host for inventory-hub (default: 127.0.0.1).",
+  )
+  parser.add_argument(
+      "--port",
+      type=int,
+      default=8766,
+      help="HTTP port for inventory-hub (default: 8766).",
   )
   parser.add_argument(
       "--output-dir",
@@ -62,10 +84,21 @@ def main(argv: Sequence[str] | None = None) -> int:
   )
   args = parser.parse_args(argv)
 
+  if args.source == "inventory-hub":
+    from build_inventory import main as build_inventory_main  # pylint: disable=import-outside-toplevel
+
+    hub_args = ["serve", "--host", str(args.host), "--port", str(args.port)]
+    if args.config is not None:
+      hub_args += ["--config", str(args.config)]
+    return build_inventory_main(hub_args)
+
+  if args.config is None:
+    parser.error("--config is required for this --source target.")
+
   if args.source == "inventory":
     from build_inventory import main as build_inventory_main  # pylint: disable=import-outside-toplevel
 
-    return build_inventory_main(["--config", str(args.config)])
+    return build_inventory_main(["build", "--config", str(args.config)])
 
   if args.source in ("webtiles", "webtiles-plan"):
     from acquire_webtiles import main as webtiles_main  # pylint: disable=import-outside-toplevel
