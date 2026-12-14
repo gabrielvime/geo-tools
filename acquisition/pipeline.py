@@ -59,10 +59,12 @@ from acquisition.radiometry import (
 )
 from acquisition.report import build_pilot_reports
 from acquisition.review_workspace import build_review_workspace, find_manual_mask_for_sample
+from acquisition.scene_cache import SceneCacheManager
 from acquisition.screening import screen_rgb_preview, search_alternative_stac_items
 from acquisition.stac_client import (
     RawAssetRecord,
     acquire_raw_window,
+    apply_cbers_cog_mirror_to_item,
     archive_stac_item_dict,
     inspect_cloud_metadata,
     resolve_and_archive_stac_item,
@@ -449,6 +451,7 @@ def _process_single_sample(
     screen_previews: bool,
     enable_substitution: bool,
     resume: bool,
+    scene_cache: SceneCacheManager | None = None,
 ) -> _SampleOutcome:
   """Executes P02–P07 for a single sample (thread-safe, timed per stage, checkpointed)."""
   t0 = time.perf_counter()
@@ -593,17 +596,22 @@ def _process_single_sample(
         old_value="planned",
         new_value="downloading",
     )
+    cog_mirror_url = sensor_acq.get("cog_mirror_base_url")
+    require_cog_mirror = bool(sensor_acq.get("require_cog_mirror", False))
     logger.info("  %s[P02] Resolving STAC item %s/%s...", log_prefix, collection_id, stac_item_id)
-    wrapper, stac_path, stac_sha, retries = resolve_and_archive_stac_item(
-        provider=str(sensor_acq["provider"]),
-        stac_url=str(sensor_acq["stac_url"]),
-        collection=collection_id,
-        item_id=stac_item_id,
-        stac_root=stac_root,
-        max_attempts=max_attempts,
-        timeout_s=timeout_s,
-        retry_wait_s=retry_wait_s,
-    )
+    resolve_kwargs: dict[str, Any] = {
+        "provider": str(sensor_acq["provider"]),
+        "stac_url": str(sensor_acq["stac_url"]),
+        "collection": collection_id,
+        "item_id": stac_item_id,
+        "stac_root": stac_root,
+        "max_attempts": max_attempts,
+        "timeout_s": timeout_s,
+        "retry_wait_s": retry_wait_s,
+    }
+    if cog_mirror_url:
+      resolve_kwargs["cog_mirror_base_url"] = str(cog_mirror_url)
+    wrapper, stac_path, stac_sha, retries = resolve_and_archive_stac_item(**resolve_kwargs)
     item_dict = wrapper["item"]
     aoi_bounds = aoi_bounds_map[aoi_id]
     asset_cfg = sensor_acq["assets"]
@@ -616,6 +624,9 @@ def _process_single_sample(
       prev_max_br = float(cfg.pilot.get("preview_max_bright_fraction", 0.25))
       prev_sz = int(cfg.pilot.get("preview_size_px", 192))
 
+      staged_for_orig = (
+          scene_cache.get_scene_assets(stac_item_id) if scene_cache is not None else None
+      )
       orig_score = screen_rgb_preview(
           item_dict=item_dict,
           sensor_id=sensor_id,
@@ -625,6 +636,7 @@ def _process_single_sample(
           preview_png_path=preview_dir / f"{stac_item_id}_rgb_preview.png",
           run_root=run_dir,
           local_raw_dir=prior_raw_dir,
+          local_scene_assets=staged_for_orig,
           preview_size_px=prev_sz,
           max_nodata_fraction=prev_max_nd,
           max_bright_fraction=prev_max_br,
@@ -668,6 +680,13 @@ def _process_single_sample(
         best_alt_item = None
         for alt in alt_items:
           alt_id = str(alt["id"])
+          if cog_mirror_url:
+            alt, mirrored = apply_cbers_cog_mirror_to_item(
+                alt, mirror_base_url=str(cog_mirror_url)
+            )
+            if require_cog_mirror and not mirrored:
+              logger.info("    %s[P02] Skipping alt %s (not on AWS COG mirror).", log_prefix, alt_id)
+              continue
           alt_score = screen_rgb_preview(
               item_dict=alt,
               sensor_id=sensor_id,
@@ -779,12 +798,18 @@ def _process_single_sample(
     raw_dir = run_dir / "raw" / sensor_id / sample_id / attempt_id
 
     raw_records: dict[str, RawAssetRecord] = {}
+    staged_for_final = (
+        scene_cache.get_scene_assets(stac_item_id) if scene_cache is not None else None
+    )
     for logical_name, stac_key in asset_cfg.items():
       if stac_key not in assets_map:
         if logical_name == "scl":
           continue  # SCL missing is recorded as unknown quality, not radiometric NoData (§6).
         raise KeyError(f"ASSET_MISSING: {stac_item_id} missing asset '{stac_key}'.")
       fallback_raw = (prior_raw_dir / f"{stac_key}.tif") if prior_raw_dir is not None else None
+      cached_scene_band = (
+          staged_for_final.get(stac_key) if staged_for_final is not None else None
+      )
       raw_records[logical_name] = acquire_raw_window(
           href=assets_map[stac_key]["href"],
           asset_key=stac_key,
@@ -799,6 +824,7 @@ def _process_single_sample(
           retry_wait_s=retry_wait_s,
           reuse_existing=resume,
           fallback_raw_path=fallback_raw,
+          source_override_path=cached_scene_band,
           log_prefix=log_prefix,
       )
     row_out["raw_integrity_pass"] = True
@@ -1347,6 +1373,8 @@ def run_pilot_pipeline(
     enable_substitution: bool | None = None,
     full_dataset: bool = False,
     sensor_filter: str | None = None,
+    use_cbers_scene_cache: bool = False,
+    scene_download_workers: int = 2,
 ) -> PilotRunSummary:
   """Executes P01–P08 for the pilot (32 images) or full dataset (`full_dataset=True`)."""
   effective_workers = int(
@@ -1594,29 +1622,47 @@ def run_pilot_pipeline(
   )
 
   outcomes_by_idx: dict[int, _SampleOutcome] = {}
-  if effective_workers == 1:
-    for idx, rec in enumerate(records, start=1):
-      outcomes_by_idx[idx] = _process_single_sample(
-          idx=idx,
-          total=total,
-          rec=rec,
-          cfg=cfg,
-          run_dir=run_dir,
-          audit=audit,
-          aoi_bounds_map=aoi_bounds_map,
-          aoi_block_map=aoi_block_map,
-          scene_count_map=scene_count_map,
-          partner_datetime_map=partner_datetime_map,
-          prior_raw_map=prior_raw_map,
-          manual_masks_dir=manual_masks_dir,
-          screen_previews=eff_screen,
-          enable_substitution=eff_subst,
-          resume=resume,
-      )
-  else:
-    with concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers) as pool:
-      future_to_idx = {
-          pool.submit(
+  scene_cache = (
+      SceneCacheManager(run_dir, max_concurrent_downloads=scene_download_workers)
+      if use_cbers_scene_cache
+      else None
+  )
+
+  def _run_batch(
+      batch_items: list[tuple[int, dict[str, Any]]],
+      *,
+      cache: SceneCacheManager | None,
+      stagger_s: float = 0.0,
+  ) -> None:
+    if effective_workers == 1 or len(batch_items) <= 1:
+      for idx, rec in batch_items:
+        outcomes_by_idx[idx] = _process_single_sample(
+            idx=idx,
+            total=total,
+            rec=rec,
+            cfg=cfg,
+            run_dir=run_dir,
+            audit=audit,
+            aoi_bounds_map=aoi_bounds_map,
+            aoi_block_map=aoi_block_map,
+            scene_count_map=scene_count_map,
+            partner_datetime_map=partner_datetime_map,
+            prior_raw_map=prior_raw_map,
+            manual_masks_dir=manual_masks_dir,
+            screen_previews=eff_screen,
+            enable_substitution=eff_subst,
+            resume=resume,
+            scene_cache=cache,
+        )
+    else:
+      with concurrent.futures.ThreadPoolExecutor(
+          max_workers=min(effective_workers, len(batch_items))
+      ) as pool:
+        future_to_idx: dict[concurrent.futures.Future[_SampleOutcome], int] = {}
+        for pos, (idx, rec) in enumerate(batch_items):
+          if stagger_s > 0.0 and 0 < pos < effective_workers:
+            time.sleep(stagger_s)
+          fut = pool.submit(
               _process_single_sample,
               idx=idx,
               total=total,
@@ -1633,12 +1679,160 @@ def run_pilot_pipeline(
               screen_previews=eff_screen,
               enable_substitution=eff_subst,
               resume=resume,
-          ): idx
-          for idx, rec in enumerate(records, start=1)
-      }
-      for fut in concurrent.futures.as_completed(future_to_idx):
-        idx = future_to_idx[fut]
-        outcomes_by_idx[idx] = fut.result()
+              scene_cache=cache,
+          )
+          future_to_idx[fut] = idx
+        for fut in concurrent.futures.as_completed(future_to_idx):
+          idx = future_to_idx[fut]
+          outcomes_by_idx[idx] = fut.result()
+
+  # Partition ordered records into Sentinel runs (direct COG parallel) and CBERS
+  # scene-grouped batches (stage each STAC scene once, crop all AOIs locally, clean up).
+  indexed_records = list(enumerate(records, start=1))
+  cbers_items = [(i, r) for i, r in indexed_records if str(r["sensor_id"]).lower() == "cbers"]
+  other_items = [(i, r) for i, r in indexed_records if str(r["sensor_id"]).lower() != "cbers"]
+
+  # Preserve whether Sentinel or CBERS came first in `ordered_df`.
+  sentinel_first = (
+      bool(other_items)
+      and (not cbers_items or other_items[0][0] < cbers_items[0][0])
+  )
+
+  def _execute_cbers_scene_grouped() -> None:
+    if not cbers_items:
+      return
+    if scene_cache is None:
+      # Keep AOIs grouped by (split, stac_item_id, aoi_id) so adjacent AOIs on the
+      # same CBERS row share 16 MB strips inside GDAL's 256 MB VSI RAM cache.
+      split_rank: dict[str, int] = {}
+      for _, rec in cbers_items:
+        sp = str(rec["split"]).strip().lower()
+        if sp not in split_rank:
+          split_rank[sp] = len(split_rank)
+      cbers_locality_ordered = sorted(
+          cbers_items,
+          key=lambda pair: (
+              split_rank[str(pair[1]["split"]).strip().lower()],
+              str(pair[1]["stac_item_id"]),
+              str(pair[1]["aoi_id"]),
+          ),
+      )
+      cbers_has_cog_mirror = bool(cfg.acquisition["cbers"].get("cog_mirror_base_url"))
+      _run_batch(
+          cbers_locality_ordered,
+          cache=None,
+          stagger_s=0.0 if cbers_has_cog_mirror else 1.5,
+      )
+      return
+
+    # Load already-completed CBERS checkpoints upfront so completed scenes are skipped.
+    pending_cbers: list[tuple[int, dict[str, Any]]] = []
+    for idx, rec in cbers_items:
+      sid = str(rec["sample_id"])
+      if resume:
+        loaded = _try_load_resumed_outcome(run_dir, sid, cfg.config_sha256)
+        if loaded is not None:
+          logger.info(
+              "[%d/%d %s] Resumed (%s, preserved)",
+              idx,
+              total,
+              sid,
+              loaded.row_out.get("attempt_status"),
+          )
+          outcomes_by_idx[idx] = loaded
+          continue
+      pending_cbers.append((idx, rec))
+
+    if not pending_cbers:
+      return
+
+    # Group pending CBERS AOIs by (split, stac_item_id) while keeping `--order` split priority.
+    scene_groups: dict[tuple[str, str], list[tuple[int, dict[str, Any]]]] = {}
+    group_order: list[tuple[str, str]] = []
+    for idx, rec in pending_cbers:
+      key = (str(rec["split"]).strip().lower(), str(rec["stac_item_id"]))
+      if key not in scene_groups:
+        scene_groups[key] = []
+        group_order.append(key)
+      scene_groups[key].append((idx, rec))
+
+    logger.info(
+        "[SCENE-CACHE] CBERS grouped into %d scene batches covering %d pending AOIs "
+        "(download_workers=%d, processing_workers=%d).",
+        len(group_order),
+        len(pending_cbers),
+        scene_download_workers,
+        effective_workers,
+    )
+
+    cbers_acq = cfg.acquisition["cbers"]
+    cbers_asset_keys = list(cbers_acq["assets"].values())
+    stac_root = run_dir / "stac"
+    max_attempts = int(cfg.pilot["max_http_attempts"])
+    timeout_s = int(cfg.pilot["http_timeout_s"])
+    retry_wait_s = float(cfg.pilot.get("http_retry_wait_s", 60.0))
+
+    for g_idx, (split_key, item_id) in enumerate(group_order, start=1):
+      batch = scene_groups[(split_key, item_id)]
+      collection_id = str(batch[0][1]["collection_id"])
+
+      # Skip downloading the full scene if every AOI in this batch already has raw cutouts.
+      all_have_prior_raw = all(
+          prior_raw_map.get((str(r["sample_id"]), item_id)) is not None
+          for _, r in batch
+      )
+      staged_ok = False
+      if not all_have_prior_raw:
+        try:
+          logger.info(
+              "[SCENE-CACHE] Batch %d/%d (%s | %s | %d AOIs)",
+              g_idx,
+              len(group_order),
+              split_key,
+              item_id,
+              len(batch),
+          )
+          wrapper, _, _, _ = resolve_and_archive_stac_item(
+              provider=str(cbers_acq["provider"]),
+              stac_url=str(cbers_acq["stac_url"]),
+              collection=collection_id,
+              item_id=item_id,
+              stac_root=stac_root,
+              max_attempts=max_attempts,
+              timeout_s=timeout_s,
+              retry_wait_s=retry_wait_s,
+          )
+          assets_map = (wrapper.get("item") or {}).get("assets") or {}
+          present_keys = [k for k in cbers_asset_keys if k in assets_map]
+          if present_keys:
+            scene_cache.stage_scene(
+                stac_item_id=item_id,
+                assets_map=assets_map,
+                asset_keys=present_keys,
+                aoi_count=len(batch),
+                max_attempts=max(max_attempts, 5),
+                retry_wait_s=retry_wait_s,
+            )
+            staged_ok = True
+        except Exception as exc:  # pylint: disable=broad-except
+          logger.warning(
+              "[SCENE-CACHE] Could not stage %s (%s); falling back to per-AOI reads.",
+              item_id,
+              exc,
+          )
+
+      try:
+        _run_batch(batch, cache=scene_cache if staged_ok else None)
+      finally:
+        if staged_ok:
+          scene_cache.release_scene(item_id)
+
+  if sentinel_first:
+    _run_batch(other_items, cache=None)
+    _execute_cbers_scene_grouped()
+  else:
+    _execute_cbers_scene_grouped()
+    _run_batch(other_items, cache=None)
 
   # Aggregate outcomes strictly in work_df order for deterministic tables and reports.
   sample_rows: list[dict[str, Any]] = []

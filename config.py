@@ -5,12 +5,13 @@ Configurations file
 from pystac_client import Client
 
 SOURCES = {
-    'cbers': ['CBERS-4A', 'cbers_imagery'], 
+    'cbers': ['CBERS-4A', 'cbers_imagery'],
     'sentinel-2': ['Sentinel-2 L2A (AWS)', 'sentinel2_imagery'],
     'google': ['Google XYZ Tiles', 'google_imagery-grids'],
-    'bing': ['Bing STAC', 'bing_imagery'],
-    'landsat': ['Landsat 8/9', 'landsat_imagery']
-    }
+    'bing': ['Bing Quadkey Tiles', 'bing_imagery'],
+    'osm': ['OpenStreetMap XYZ Tiles', 'osm_imagery'],
+    'landsat': ['Landsat 8/9', 'landsat_imagery'],
+}
 """'source':['Source Name','source_path']"""
 
 

@@ -16,8 +16,8 @@ def main(argv: Sequence[str] | None = None) -> int:
       "--source",
       type=str,
       required=True,
-      choices=["inventory", "pilot", "pilot-plan"],
-      help="Execution target: inventory, pilot, or pilot-plan.",
+      choices=["inventory", "pilot", "pilot-plan", "webtiles", "webtiles-plan"],
+      help="Execution target: inventory, pilot, pilot-plan, webtiles, or webtiles-plan.",
   )
   parser.add_argument(
       "--config",
@@ -66,6 +66,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     from build_inventory import main as build_inventory_main  # pylint: disable=import-outside-toplevel
 
     return build_inventory_main(["--config", str(args.config)])
+
+  if args.source in ("webtiles", "webtiles-plan"):
+    from acquire_webtiles import main as webtiles_main  # pylint: disable=import-outside-toplevel
+
+    wt_cmd = "plan" if args.source == "webtiles-plan" else "run"
+    wt_args = [wt_cmd, "--config", str(args.config)]
+    if args.output_dir is not None:
+      wt_args += ["--output-dir", str(args.output_dir)]
+    if args.run_id is not None:
+      wt_args += ["--run-id", str(args.run_id)]
+    if args.workers is not None:
+      wt_args += ["--workers", str(args.workers)]
+    if args.resume:
+      wt_args.append("--resume")
+    if args.limit is not None:
+      wt_args += ["--limit", str(args.limit)]
+    return webtiles_main(wt_args)
 
   from acquire_dataset import main as acquire_main  # pylint: disable=import-outside-toplevel
 

@@ -12,7 +12,7 @@ import hashlib
 import json
 import math
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +58,8 @@ DEFAULT_PILOT_CONFIG: dict[str, Any] = {
             "provider": "inpe_bdc",
             "stac_url": "https://data.inpe.br/bdc/stac/v1",
             "collection": "CB4A-WPM-L4-DN-1",
+            "cog_mirror_base_url": None,
+            "require_cog_mirror": False,
             "assets": {
                 "pan": "BAND0",
                 "blue": "BAND1",
@@ -299,8 +301,13 @@ def load_pilot_config(
 
   # Normalize acquisition window if inventory config used date-only strings.
   acq = merged["acquisition"]
+  inv_acq = inv_raw.get("acquisition") if isinstance(inv_raw.get("acquisition"), dict) else {}
   if "T" not in str(acq.get("start_date", "")):
     acq["start_date"] = f"{acq['start_date']}T00:00:00Z"
+  if inv_acq.get("end_date") and not inv_acq.get("end_exclusive"):
+    end_raw = str(inv_acq["end_date"]).strip()[:10]
+    next_day = date.fromisoformat(end_raw) + timedelta(days=1)
+    acq["end_exclusive"] = f"{next_day.isoformat()}T00:00:00Z"
 
   ds_raw = inv_raw.get("dataset") or {}
   inv_dir = inv_cfg_path.parent

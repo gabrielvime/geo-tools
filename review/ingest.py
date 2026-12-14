@@ -40,7 +40,6 @@ def _locate_aoi_dir(
     roots.append(workspace_dir.expanduser().resolve() / "qgis_aois")
   roots.append(run_dir / "review_workspace" / "qgis_aois")
 
-  sensors = [sensor_id] if sensor_id else ["cbers", "sentinel"]
   classes = (
       ["negative" if str(class_candidate).lower() == "negative" else "positive"]
       if class_candidate
@@ -52,9 +51,14 @@ def _locate_aoi_dir(
     flat_cand = root / sample_id
     if flat_cand.is_dir():
       return flat_cand
+    sensors = (
+        [str(sensor_id).lower()]
+        if sensor_id
+        else sorted(p.name for p in root.iterdir() if p.is_dir())
+    )
     for s in sensors:
       for c in classes:
-        cand = root / str(s).lower() / c / sample_id
+        cand = root / s / c / sample_id
         if cand.is_dir():
           return cand
   return None

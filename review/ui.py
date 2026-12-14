@@ -380,6 +380,9 @@ def write_review_html(
   }}
   .badge.cbers {{ background: var(--sky-pill); color: var(--sky-ink); }}
   .badge.sentinel {{ background: var(--ok-pill); color: var(--ok-ink); }}
+  .badge.google {{ background: var(--warn-pill); color: var(--warn-ink); }}
+  .badge.bing {{ background: var(--purple-pill); color: var(--purple-ink); }}
+  .badge.osm {{ background: var(--ok-pill); color: var(--ok-ink); }}
   .badge.pos {{ background: var(--warn-pill); color: var(--warn-ink); }}
   .badge.neg {{ background: var(--badge-bg); color: var(--muted); }}
   .badge.pair {{ background: var(--purple-pill); color: var(--purple-ink); }}
@@ -684,9 +687,7 @@ def write_review_html(
 <div class="toolbar">
   <input type="text" id="fSearch" placeholder="Search AOI, sample_id, or STAC item..." />
   <select id="fSensor">
-    <option value="">Sensor: All</option>
-    <option value="cbers">CBERS-4A</option>
-    <option value="sentinel">Sentinel-2</option>
+    <option value="">Sensor / Source: All</option>
   </select>
   <select id="fSplit">
     <option value="">Split: All</option>
@@ -908,11 +909,27 @@ const PAIR_PARTNER_BY_SID = (() => {{
 }})();
 
 const SENSORS_PRESENT = (() => {{
-  const order = ["sentinel", "cbers"];
+  const order = ["sentinel", "cbers", "google", "bing", "osm"];
   const found = Array.from(new Set(BOOTSTRAP.items.map(it => it.sensor_id)));
   return order.filter(s => found.includes(s)).concat(found.filter(s => !order.includes(s)));
 }})();
-const SENSOR_DISPLAY = {{ sentinel: "Sentinel-2", cbers: "CBERS-4A" }};
+const SENSOR_DISPLAY = {{
+  sentinel: "Sentinel-2",
+  cbers: "CBERS-4A",
+  google: "Google",
+  bing: "Bing",
+  osm: "OpenStreetMap"
+}};
+(() => {{
+  const sel = document.getElementById("fSensor");
+  if (!sel) return;
+  for (const s of SENSORS_PRESENT) {{
+    const opt = document.createElement("option");
+    opt.value = s;
+    opt.textContent = SENSOR_DISPLAY[s] || s.toUpperCase();
+    sel.appendChild(opt);
+  }}
+}})();
 const SPLITS_ORDER = ["train", "val", "test"];
 
 function computeFullDatasetGoals() {{

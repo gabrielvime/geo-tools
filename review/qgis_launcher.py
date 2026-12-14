@@ -228,6 +228,9 @@ if CFG.get("tif_path") and Path(CFG["tif_path"]).is_file():
             origin.setStatAccuracy(acc)
           renderer.setMinMaxOrigin(origin)
         img_layer.setRenderer(renderer)
+      elif provider.bandCount() == 3:
+        # 3-band RGB imagery (Google, Bing, OSM): natural RGB bands (1, 2, 3)
+        img_layer.setRenderer(QgsMultiBandColorRenderer(provider, 1, 2, 3))
     except Exception as exc:
       print(f"[geo-tools/review] Raster styling warning: {{exc}}", file=sys.stderr)
     project.setCrs(img_layer.crs())

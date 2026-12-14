@@ -27,6 +27,7 @@ from rasterio.enums import Resampling
 from rasterio.warp import transform_bounds
 from shapely.geometry import box, shape
 
+from acquisition.scene_cache import GDAL_RESILIENT_ENV
 from acquisition.stac_client import (
     _is_permanent_http_error,
     _retry_delay_seconds,
@@ -190,13 +191,14 @@ def screen_rgb_preview(
     preview_png_path: Path,
     run_root: Path,
     local_raw_dir: Path | None = None,
+    local_scene_assets: dict[str, Path] | None = None,
     preview_size_px: int = 192,
     max_nodata_fraction: float = 0.01,
     max_bright_fraction: float = 0.25,
     max_attempts: int = 2,
     retry_wait_s: float = 15.0,
 ) -> RgbPreviewScore:
-  """Inspects an RGB preview (local raw if present, else fast remote COG read)."""
+  """Inspects an RGB preview (local raw, staged scene cache, or remote COG read)."""
   t0 = time.perf_counter()
   item_id = str(item_dict.get("id") or "unknown")
   props = item_dict.get("properties") or {}
@@ -204,13 +206,7 @@ def screen_rgb_preview(
   cloud_info = inspect_cloud_metadata(props)
   assets_map = item_dict.get("assets") or {}
 
-  gdal_env = {
-      "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",
-      "CPL_VSIL_CURL_ALLOWED_EXTENSIONS": ".tif,.tiff,.TIF,.TIFF",
-      "GDAL_HTTP_CONNECTTIMEOUT": "30",
-      "GDAL_HTTP_TIMEOUT": "90",
-      "VSI_CACHE": "TRUE",
-  }
+  gdal_env = dict(GDAL_RESILIENT_ENV)
 
   rgb_keys = ("red", "green", "blue")
   local_files: dict[str, Path] = {}
@@ -221,8 +217,22 @@ def screen_rgb_preview(
       if candidate.is_file():
         local_files[lname] = candidate
 
-  use_local = len(local_files) == 3
-  screening_source = "local_raw" if use_local else "remote_cog_preview"
+  scene_files: dict[str, Path] = {}
+  if len(local_files) < 3 and local_scene_assets:
+    for lname in rgb_keys:
+      stac_key = asset_cfg[lname]
+      candidate = local_scene_assets.get(stac_key)
+      if candidate is not None and candidate.is_file():
+        scene_files[lname] = candidate
+
+  use_local_raw = len(local_files) == 3
+  use_local_scene = (not use_local_raw) and (len(scene_files) == 3)
+  if use_local_raw:
+    screening_source = "local_raw"
+  elif use_local_scene:
+    screening_source = "local_scene_cache"
+  else:
+    screening_source = "remote_cog_preview"
 
   try:
     bands_unit: list[np.ndarray] = []
@@ -230,7 +240,12 @@ def screen_rgb_preview(
     for lname in rgb_keys:
       stac_key = asset_cfg[lname]
       asset_meta = assets_map.get(stac_key) or {}
-      href = str(local_files[lname]) if use_local else str(asset_meta["href"])
+      if use_local_raw:
+        href = str(local_files[lname])
+      elif use_local_scene:
+        href = str(scene_files[lname])
+      else:
+        href = str(asset_meta["href"])
 
       last_err: Exception | None = None
       band_data = None
@@ -238,7 +253,7 @@ def screen_rgb_preview(
       for attempt in range(max_attempts):
         try:
           with rasterio.Env(**gdal_env), rasterio.open(href) as src:
-            if use_local:
+            if use_local_raw:
               win = None
             else:
               win = compute_native_window_with_halo(

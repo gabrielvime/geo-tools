@@ -15,6 +15,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import quote, urlsplit
+import urllib.request
+import xml.etree.ElementTree as ET
 
 import geopandas as gpd
 import pandas as pd
@@ -206,6 +209,121 @@ def _fetch_unique_scenes(
   return scenes
 
 
+_REQUIRED_CBERS_BAND_FILES = (
+    "BAND0.tif",
+    "BAND1.tif",
+    "BAND2.tif",
+    "BAND3.tif",
+    "BAND4.tif",
+)
+
+
+def _list_s3_complete_cbers_items(
+    bucket_endpoint: str,
+    prefix_root: str,
+    path: str,
+    row: str,
+    *,
+    timeout_s: float = 20.0,
+    max_retries: int = 3,
+) -> set[str]:
+  """Lists all CBERS item IDs under `{prefix_root}/{path}/{row}/` with all 5 band COGs."""
+  prefix = f"{prefix_root.strip('/')}/{path}/{row}/"
+  ns = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
+  bands_by_item: dict[str, set[str]] = {}
+  token: str | None = None
+
+  while True:
+    url = (
+        f"{bucket_endpoint.rstrip('/')}/?list-type=2"
+        f"&prefix={quote(prefix, safe='/')}&max-keys=1000"
+    )
+    if token:
+      url += f"&continuation-token={quote(token, safe='')}"
+    root = None
+    last_err: Exception | None = None
+    for attempt in range(max_retries):
+      try:
+        with urllib.request.urlopen(url, timeout=timeout_s) as resp:
+          root = ET.fromstring(resp.read())
+        break
+      except Exception as exc:  # pylint: disable=broad-except
+        last_err = exc
+        if attempt + 1 < max_retries:
+          time.sleep(1.5 * (attempt + 1))
+    if root is None:
+      raise RuntimeError(f"S3 list failed for {prefix}: {last_err}")
+    for elem in root.findall(".//s3:Contents/s3:Key", ns):
+      key = elem.text or ""
+      parts = key.split("/")
+      if len(parts) < 2:
+        continue
+      item_id = parts[-2]
+      fname = parts[-1]
+      for suffix in _REQUIRED_CBERS_BAND_FILES:
+        if fname.endswith(f"_{suffix}"):
+          bands_by_item.setdefault(item_id, set()).add(suffix)
+          break
+    is_trunc = root.findtext("s3:IsTruncated", default="false", namespaces=ns)
+    if is_trunc.lower() == "true":
+      token = root.findtext("s3:NextContinuationToken", default=None, namespaces=ns)
+      if not token:
+        break
+    else:
+      break
+
+  return {
+      item_id
+      for item_id, found in bands_by_item.items()
+      if len(found) == len(_REQUIRED_CBERS_BAND_FILES)
+  }
+
+
+def filter_cbers_scenes_by_cog_mirror(
+    scenes: list[StacSceneRecord],
+    cog_mirror_base_url: str,
+    *,
+    max_workers: int = 8,
+) -> list[StacSceneRecord]:
+  """Keeps only CBERS STAC scenes verified to have all 5 band COGs on the AWS mirror."""
+  if not scenes:
+    return []
+  parsed = urlsplit(cog_mirror_base_url.strip())
+  bucket_endpoint = f"{parsed.scheme}://{parsed.netloc}"
+  prefix_root = parsed.path.strip("/")
+
+  prs: set[tuple[str, str]] = set()
+  for sc in scenes:
+    parts = sc.item_id.split("_")
+    if len(parts) >= 6:
+      prs.add((parts[4], parts[5]))
+
+  available_items: set[str] = set()
+  with ThreadPoolExecutor(max_workers=min(max_workers, max(1, len(prs)))) as pool:
+    futs = {
+        pool.submit(
+            _list_s3_complete_cbers_items, bucket_endpoint, prefix_root, p, r
+        ): (p, r)
+        for p, r in sorted(prs)
+    }
+    for fut in as_completed(futs):
+      pr = futs[fut]
+      try:
+        available_items.update(fut.result())
+      except Exception as exc:  # pylint: disable=broad-except
+        logger.warning("AWS COG mirror listing failed for path/row %s: %s", pr, exc)
+
+  kept = [sc for sc in scenes if sc.item_id in available_items]
+  logger.info(
+      "Filtered CBERS STAC scenes against AWS COG mirror (%s): kept %d/%d items across %d path/rows.",
+      cog_mirror_base_url,
+      len(kept),
+      len(scenes),
+      len(prs),
+  )
+  return kept
+
+
 def _match_covering_scenes(
     aois_4326: gpd.GeoDataFrame,
     scenes: list[StacSceneRecord],
@@ -366,6 +484,15 @@ def query_stac_availability(
       dt_range,
       max_workers=max_workers,
   )
+  if (
+      config.acquisition.cbers.cog_mirror_base_url
+      and config.acquisition.cbers.require_cog_mirror
+  ):
+    cbers_scenes = filter_cbers_scenes_by_cog_mirror(
+        cbers_scenes,
+        config.acquisition.cbers.cog_mirror_base_url,
+        max_workers=max(max_workers, 8),
+    )
   sentinel_scenes = _fetch_unique_scenes(
       config.acquisition.sentinel.stac_url,
       config.acquisition.sentinel.collection,

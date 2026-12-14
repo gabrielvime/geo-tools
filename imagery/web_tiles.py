@@ -1,151 +1,130 @@
+"""Web-tile mosaic exporter (Google, Bing, OpenStreetMap) built on `geo-tools/webtiles`.
+
+Preserves the legacy `getData(gdf, shapefile_name, source)` entry point for
+existing scripts while delegating tile downloading, rate limiting, Bing quadkey
+addressing, OpenStreetMap support, and GeoTIFF export to the modular
+`webtiles` package.
+"""
+
+from __future__ import annotations
+
+import logging
 import os
-from io import BytesIO
 from pathlib import Path
-import mercantile
+
+import geopandas as gpd
 import numpy as np
 import rasterio
 from rasterio.transform import from_bounds
-from rasterio.windows import from_bounds as window_from_bounds
-from rasterio.warp import transform_bounds
-from rasterio.enums import Resampling
-from rasterio.io import MemoryFile
-import requests
-from PIL import Image
-import time
-import random
 
 import config
 from shape import shape_tools
+from webtiles.client import fetch_aoi_mosaic
+from webtiles.config import WebTileProviderConfig
 
-def getData(gdf, shapefile_name, source):
-    
-    output_dir = os.path.join(config.SOURCES.get(source)[1], shapefile_name)
-    os.makedirs(output_dir, exist_ok=True)
-    print(f"Pasta criada/verificada: {output_dir}")
+logger = logging.getLogger(__name__)
 
-    sub_parts = shape_tools.divide(gdf)
-    total_parts = len(sub_parts)
-    print(f"O polígono foi dividido em {total_parts} partes otimizadas.")
 
-    for idx, part in enumerate(sub_parts):
-        print(f"\n--- Processando parte {idx + 1} de {total_parts} ---")
-        
-        requests_cont = 0
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        }
+def fetch_web_tiles(
+    gdf: gpd.GeoDataFrame,
+    shapefile_name: str,
+    source: str,
+    *,
+    output_dir: Path | str | None = None,
+    zoom: int | str | None = None,
+    resolution: int | None = None,
+    style: str | None = None,
+    draw_polygon: bool | None = None,
+    tile_workers: int = 4,
+    cache_dir: Path | None = None,
+) -> list[Path]:
+  """Downloads web-tile GeoTIFF mosaics for `gdf` using Google, Bing, or OSM.
 
-        exp_minx, exp_miny, exp_maxx, exp_maxy = part.total_bounds
+  Args:
+    gdf: Input GeoDataFrame (any CRS; projected to EPSG:3857 for subdivision).
+    shapefile_name: Output folder / filename prefix.
+    source: Provider ID (`'google'`, `'bing'`, `'osm'`, or custom).
+    output_dir: Optional explicit output directory (defaults to `config.SOURCES`).
+    zoom: Tile zoom level (int or `'auto'`; defaults to `config.ZOOM`).
+    resolution: Output square pixel size (defaults to `config.RESOLUTION`).
+    style: Optional provider style (e.g. `'satellite'`, `'hybrid'`, `'aerial'`, `'standard'`).
+    draw_polygon: Whether to overlay the polygon outline (defaults to `config.DRAW_POLYGON`).
+    tile_workers: Concurrent tile HTTP requests per sub-part.
+    cache_dir: Optional local disk cache directory for raw tiles.
 
-        w_4326, s_4326, e_4326, n_4326 = transform_bounds("EPSG:3857", "EPSG:4326", exp_minx, exp_miny, exp_maxx, exp_maxy)
+  Returns:
+    List of exported GeoTIFF file paths.
+  """
+  src_key = str(source).strip().lower()
+  if src_key in ("openstreetmap", "open_street_map", "open-street-map"):
+    src_key = "osm"
 
-        print("Buscando XYZ tiles para a sub-área...")
-        tiles = list(mercantile.tiles(w_4326, s_4326, e_4326, n_4326, config.ZOOM))
+  if output_dir is not None:
+    out_path = Path(output_dir)
+  else:
+    source_entry = config.SOURCES.get(src_key)
+    base_dir = source_entry[1] if source_entry else f"{src_key}_imagery"
+    out_path = Path(base_dir) / shapefile_name
+  out_path.mkdir(parents=True, exist_ok=True)
 
-        min_x = min(t.x for t in tiles)
-        max_x = max(t.x for t in tiles)
-        min_y = min(t.y for t in tiles)
-        max_y = max(t.y for t in tiles)
+  gdf_3857 = gdf.to_crs("EPSG:3857") if gdf.crs is not None else gdf.set_crs("EPSG:3857")
+  sub_parts = shape_tools.divide(gdf_3857)
+  out_res = int(resolution if resolution is not None else config.RESOLUTION)
+  use_zoom: int | str = config.ZOOM if zoom is None else zoom
+  do_draw = bool(config.DRAW_POLYGON if draw_polygon is None else draw_polygon)
 
-        print("Criando mosaico da parte...")
-        img_w = (max_x - min_x + 1) * 256
-        img_h = (max_y - min_y + 1) * 256
-        
-        mosaic = Image.new("RGB", (img_w, img_h))
+  prov_cfg = WebTileProviderConfig(
+      provider_id=src_key,
+      style=style,
+      zoom=use_zoom,
+  )
 
-        total_tiles = (max_x - min_x + 1) * (max_y - min_y + 1)
-        i = 1
-        for ty in range(min_y, max_y + 1):
-            for tx in range(min_x, max_x + 1):
-                if source == 'google':
-                    url = f'https://mt1.google.com/vt/lyrs=s&x={tx}&y={ty}&z={config.ZOOM}'
-                elif source == 'bing':
-                    qk = mercantile.quadkey(tx, ty, config.ZOOM)
-                    url = f""
-                    if not url:
-                        raise ValueError("Bing tile URL endpoint is not configured.")
-                else:
-                    raise ValueError(f"Unsupported web tile source: '{source}'")
-                    
-                if requests_cont >= 100:
-                    print(f'Limite de requisições excedido!! Pausando...')
-                    for s in range(300, -1, -1):
-                        time.sleep(1)
-                    requests_cont = 0
+  exported: list[Path] = []
+  for idx, part in enumerate(sub_parts):
+    bounds_3857 = tuple(float(v) for v in part.total_bounds)
+    mosaic = fetch_aoi_mosaic(
+        provider_cfg=prov_cfg,
+        aoi_bounds=bounds_3857,
+        target_crs="EPSG:3857",
+        width_px=out_res,
+        height_px=out_res,
+        tile_workers=tile_workers,
+        cache_dir=cache_dir,
+    )
+    final_transform = from_bounds(*bounds_3857, out_res, out_res)
+    rgb_u8 = mosaic.rgb_chw_u8
+    if do_draw:
+      hwc = np.transpose(rgb_u8, (1, 2, 0)).copy()
+      drawn = shape_tools.draw(
+          image=hwc,
+          shape=gdf_3857,
+          transform=final_transform,
+          crs="EPSG:3857",
+      )
+      rgb_u8 = np.transpose(drawn, (2, 0, 1))
 
-                response = requests.get(url, headers=headers)
-                requests_cont += 1
+    out_file = out_path / f"{shapefile_name}_part_{idx}_z{mosaic.zoom_used}.tif"
+    meta = {
+        "driver": "GTiff",
+        "height": out_res,
+        "width": out_res,
+        "count": 3,
+        "dtype": "uint8",
+        "crs": "EPSG:3857",
+        "transform": final_transform,
+        "compress": "DEFLATE",
+    }
+    with rasterio.open(out_file, "w", **meta) as dst:
+      dst.write(rgb_u8)
+      dst.set_band_description(1, "R")
+      dst.set_band_description(2, "G")
+      dst.set_band_description(3, "B")
+    exported.append(out_file)
+    logger.info("Exported %s (%d/%d tiles, failed=%d)", out_file, mosaic.tiles_total, mosaic.tiles_total, mosaic.tiles_failed)
 
-                if response.status_code == 200:
-                    tile_img = Image.open(BytesIO(response.content))
-                    px = (tx - min_x) * 256
-                    py = (ty - min_y) * 256
-                    mosaic.paste(tile_img, (px, py))
-                i += 1
+  return exported
 
-        top_left_bounds = mercantile.xy_bounds(min_x, min_y, config.ZOOM)
-        bottom_right_bounds = mercantile.xy_bounds(max_x, max_y, config.ZOOM)
 
-        transform = from_bounds(top_left_bounds.left, bottom_right_bounds.bottom, bottom_right_bounds.right, top_left_bounds.top, img_w, img_h)
-        arr = np.array(mosaic)
-
-        out_w = config.RESOLUTION
-        out_h = config.RESOLUTION
-
-        meta = {
-            "driver": "GTiff",
-            "height": img_h,
-            "width": img_w,
-            "count": 3,
-            "dtype": "uint8",
-            "crs": "EPSG:3857",
-            "transform": transform,
-        }
-
-        with MemoryFile() as memfile:
-            with memfile.open(**meta) as dataset:
-                dataset.write(arr[:, :, 0], 1)
-                dataset.write(arr[:, :, 1], 2)
-                dataset.write(arr[:, :, 2], 3)
-                
-                window = window_from_bounds(exp_minx, exp_miny, exp_maxx, exp_maxy, dataset.transform)
-                
-                cropped_image = dataset.read(
-                    window=window, 
-                    out_shape=(3, out_h, out_w),
-                    resampling=Resampling.bilinear,
-                    boundless=False, fill_value=0
-                )
-                
-                final_transform = rasterio.transform.from_bounds(
-                    exp_minx, exp_miny, exp_maxx, exp_maxy, 
-                    out_w, out_h
-                )
-        
-        meta.update({
-            'height': out_h,
-            'width': out_w,
-            'transform': final_transform
-        })
-
-        # Desenha apenas a porção real da propriedade que pertence a este bloco
-        if config.DRAW_POLYGON:
-            print(f'Desenhando polígono na parte {idx + 1}...')
-            img_to_draw = np.transpose(cropped_image, (1, 2, 0))
-            arr = shape_tools.draw(
-                image=img_to_draw, 
-                shape=gdf,
-                transform=final_transform, 
-                crs="EPSG:3857")
-        else:
-            arr = np.transpose(cropped_image, (1, 2, 0))
-
-        output_filepath = os.path.join(output_dir, f"{shapefile_name}_part_{idx}_z{config.ZOOM}.tif")
-
-        print(f"Exportando parte para {output_filepath}...")
-        with rasterio.open(output_filepath, "w", **meta) as dst:
-            dst.write(arr[:, :, 0], 1)
-            dst.write(arr[:, :, 1], 2)
-            dst.write(arr[:, :, 2], 3)
-
-    print("Processamento de todas as partes concluído com sucesso!")
+def getData(gdf, shapefile_name, source):  # pylint: disable=invalid-name
+  """Backward-compatible wrapper around `fetch_web_tiles`."""
+  return fetch_web_tiles(gdf, shapefile_name, source)

@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
+import urllib.request
 
 import numpy as np
 import rasterio
@@ -33,6 +34,7 @@ from rasterio.warp import transform_bounds
 from rasterio.windows import Window, from_bounds as window_from_bounds
 
 from acquisition.config import sha256_file, write_strict_json
+from acquisition.scene_cache import GDAL_RESILIENT_ENV
 
 logger = logging.getLogger(__name__)
 
@@ -183,6 +185,89 @@ def fetch_stac_item_with_retry(
 
 
 _STAC_CACHE_LOCK = threading.Lock()
+_MIRROR_VERIFY_LOCK = threading.Lock()
+_MIRROR_VERIFY_CACHE: dict[tuple[str, str], bool] = {}
+
+_CBERS_MIRROR_ASSET_KEYS = ("BAND0", "BAND1", "BAND2", "BAND3", "BAND4")
+
+
+def build_cbers_cog_mirror_url(
+    item_id: str,
+    asset_key: str,
+    mirror_base_url: str,
+) -> str | None:
+  """Maps a CBERS-4A WPM item ID + band key to its AWS `brazil-eosats` COG URL."""
+  parts = str(item_id).strip().split("_")
+  if len(parts) < 6 or not parts[0].startswith("CBERS"):
+    return None
+  path, row = parts[4], parts[5]
+  base = mirror_base_url.rstrip("/")
+  return f"{base}/{path}/{row}/{item_id}/{item_id}_{asset_key}.tif"
+
+
+def _head_url_ok(url: str, *, timeout_s: float = 15.0) -> bool:
+  """Checks whether a remote COG mirror URL responds HTTP 200 to HEAD."""
+  try:
+    req = urllib.request.Request(url, method="HEAD")
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+      return int(getattr(resp, "status", 200)) == 200
+  except Exception:  # pylint: disable=broad-except
+    return False
+
+
+def apply_cbers_cog_mirror_to_item(
+    item_dict: dict[str, Any],
+    *,
+    mirror_base_url: str | None,
+    asset_keys: tuple[str, ...] = _CBERS_MIRROR_ASSET_KEYS,
+    verify_head: bool = True,
+    timeout_s: float = 15.0,
+) -> tuple[dict[str, Any], bool]:
+  """Rewrites CBERS asset hrefs to fast AWS COG mirror URLs when available.
+
+  Preserves the original INPE asset URL under `original_inpe_href` for full
+  provenance traceability. Returns `(updated_item_dict, mirror_applied)`.
+  """
+  if not mirror_base_url:
+    return item_dict, False
+  item_id = str(item_dict.get("id") or "").strip()
+  assets = item_dict.get("assets") or {}
+  if not item_id or not isinstance(assets, dict):
+    return item_dict, False
+
+  probe_key = next((k for k in asset_keys if k in assets), None)
+  if probe_key is None:
+    return item_dict, False
+  probe_url = build_cbers_cog_mirror_url(item_id, probe_key, mirror_base_url)
+  if probe_url is None:
+    return item_dict, False
+
+  cache_key = (mirror_base_url.rstrip("/"), item_id)
+  if verify_head:
+    with _MIRROR_VERIFY_LOCK:
+      available = _MIRROR_VERIFY_CACHE.get(cache_key)
+    if available is None:
+      available = _head_url_ok(probe_url, timeout_s=timeout_s)
+      with _MIRROR_VERIFY_LOCK:
+        _MIRROR_VERIFY_CACHE[cache_key] = available
+    if not available:
+      return item_dict, False
+
+  updated = dict(item_dict)
+  new_assets = {k: dict(v) if isinstance(v, dict) else v for k, v in assets.items()}
+  for key in asset_keys:
+    if key not in new_assets or not isinstance(new_assets[key], dict):
+      continue
+    mirror_url = build_cbers_cog_mirror_url(item_id, key, mirror_base_url)
+    if mirror_url is None:
+      continue
+    old_href = str(new_assets[key].get("href") or "")
+    if old_href and old_href != mirror_url and "original_inpe_href" not in new_assets[key]:
+      new_assets[key]["original_inpe_href"] = strip_url_credentials(old_href)
+    new_assets[key]["href"] = mirror_url
+    new_assets[key]["mirror_source"] = "aws_brazil_eosats"
+  updated["assets"] = new_assets
+  return updated, True
 
 
 def resolve_and_archive_stac_item(
@@ -195,12 +280,20 @@ def resolve_and_archive_stac_item(
     max_attempts: int = 3,
     timeout_s: int = 120,
     retry_wait_s: float = 60.0,
+    cog_mirror_base_url: str | None = None,
 ) -> tuple[dict[str, Any], Path, str, int]:
   """Thread-safely loads cached STAC JSON or fetches and persists it once."""
   target = stac_root / provider / collection / f"{item_id}.json"
   with _STAC_CACHE_LOCK:
     if target.is_file():
       payload = json.loads(target.read_text(encoding="utf-8"))
+      if cog_mirror_base_url:
+        rewritten, applied = apply_cbers_cog_mirror_to_item(
+            payload["item"], mirror_base_url=cog_mirror_base_url
+        )
+        if applied:
+          payload["item"] = rewritten
+          payload["cog_mirror_base_url"] = cog_mirror_base_url
       return payload, target, sha256_file(target), 0
 
   item_dict, retries = fetch_stac_item_with_retry(
@@ -211,11 +304,17 @@ def resolve_and_archive_stac_item(
       timeout_s=timeout_s,
       retry_wait_s=retry_wait_s,
   )
+  mirror_applied = False
+  if cog_mirror_base_url:
+    item_dict, mirror_applied = apply_cbers_cog_mirror_to_item(
+        item_dict, mirror_base_url=cog_mirror_base_url
+    )
   wrapper = {
       "fetched_at_utc": datetime.now(timezone.utc).isoformat(),
       "source_url": strip_url_credentials(stac_url),
       "provider": provider,
       "collection": collection,
+      "cog_mirror_base_url": cog_mirror_base_url if mirror_applied else None,
       "item": item_dict,
   }
   with _STAC_CACHE_LOCK:
@@ -371,6 +470,7 @@ def acquire_raw_window(
     retry_wait_s: float = 60.0,
     reuse_existing: bool = False,
     fallback_raw_path: Path | None = None,
+    source_override_path: Path | None = None,
     log_prefix: str = "",
 ) -> RawAssetRecord:
   """Reads a native-CRS window + halo from a COG/GeoTIFF and writes an unmodified raw GeoTIFF.
@@ -436,20 +536,21 @@ def acquire_raw_window(
       )
 
   last_err: Exception | None = None
-  gdal_env = {
-      "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",
-      "CPL_VSIL_CURL_ALLOWED_EXTENSIONS": ".tif,.tiff,.TIF,.TIFF",
-      "GDAL_HTTP_CONNECTTIMEOUT": "30",
-      "GDAL_HTTP_TIMEOUT": "120",
-      "GDAL_HTTP_MAX_RETRY": "2",
-      "GDAL_HTTP_RETRY_DELAY": "2",
-      "VSI_CACHE": "TRUE",
-  }
+  gdal_env = dict(GDAL_RESILIENT_ENV)
+  use_local_scene = source_override_path is not None and source_override_path.is_file()
+  read_target = str(source_override_path) if use_local_scene else href
+  read_mode = "local_scene_cache_window" if use_local_scene else "partial_cog_window"
   for attempt in range(max_attempts):
     try:
       t_asset = time.perf_counter()
-      logger.info("  %s[P03] Reading %s (%s)...", log_prefix, asset_key, band_code)
-      with rasterio.Env(**gdal_env), rasterio.open(href) as src:
+      logger.info(
+          "  %s[P03] Reading %s (%s%s)...",
+          log_prefix,
+          asset_key,
+          band_code,
+          " [local-cache]" if use_local_scene else "",
+      )
+      with rasterio.Env(**gdal_env), rasterio.open(read_target) as src:
         win = compute_native_window_with_halo(
             src, aoi_bounds_metric, aoi_crs, halo_px=halo_px
         )
@@ -570,7 +671,7 @@ def acquire_raw_window(
           native_dn_max=dn_max,
           sha256=sha256_file(output_path),
           bytes_size=size_bytes,
-          read_mode="partial_cog_window",
+          read_mode=read_mode,
       )
     except Exception as exc:  # pylint: disable=broad-except
       last_err = exc

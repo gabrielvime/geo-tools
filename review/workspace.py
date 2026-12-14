@@ -42,6 +42,9 @@ logger = logging.getLogger(__name__)
 
 
 def _stretch_preview(chw: np.ndarray, indices: tuple[int, int, int], size: int = 384) -> Image.Image:
+  if chw.dtype == np.uint8:
+    rgb_u8 = np.stack([chw[i] for i in indices], axis=-1)
+    return Image.fromarray(rgb_u8, mode="RGB").resize((size, size), Image.Resampling.BILINEAR)
   rgb = np.stack([chw[i] for i in indices], axis=-1).astype(np.float32)
   out = np.zeros_like(rgb, dtype=np.uint8)
   for c in range(3):
@@ -459,19 +462,20 @@ def _build_workspace_from_records(
         for fn in (f"{sample_id}_rgb.png", f"{sample_id}_fcc.png", f"{sample_id}_overlay.png"):
           if (src_prev_dir / fn).is_file():
             link_or_copy(src_prev_dir / fn, previews_dir / fn, cfg.link_mode)
-      if not (rgb_out.is_file() and fcc_out.is_file() and ovl_out.is_file()):
+      if not (rgb_out.is_file() and ovl_out.is_file()):
         with rasterio.open(img_src) as si, rasterio.open(n_path) as sn, rasterio.open(v_path) as sv:
           arr = si.read()
           n_hw = sn.read(1)
           v_hw = sv.read(1)
         rgb_img = _stretch_preview(arr, (0, 1, 2), size=384)
-        fcc_img = _stretch_preview(arr, (3, 0, 1), size=384)
         ovl_img = _overlay_masks(rgb_img, n_hw, v_hw)
         rgb_img.save(rgb_out, format="PNG")
-        fcc_img.save(fcc_out, format="PNG")
         ovl_img.save(ovl_out, format="PNG")
+        if arr.shape[0] >= 4:
+          fcc_img = _stretch_preview(arr, (3, 0, 1), size=384)
+          fcc_img.save(fcc_out, format="PNG")
       rgb_rel = rgb_out.relative_to(ws_dir).as_posix()
-      fcc_rel = fcc_out.relative_to(ws_dir).as_posix()
+      fcc_rel = fcc_out.relative_to(ws_dir).as_posix() if fcc_out.is_file() else None
       ovl_rel = ovl_out.relative_to(ws_dir).as_posix()
 
     gs_cmp_src = run_dir / "report" / "gs_comparisons" / f"{sample_id}_gs_before_after.png"

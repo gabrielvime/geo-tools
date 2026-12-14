@@ -146,6 +146,8 @@ class SensorAcquisitionConfig:
   resolution_m: float
   width_px: int
   height_px: int
+  cog_mirror_base_url: str | None = None
+  require_cog_mirror: bool = False
 
 
 @dataclass(frozen=True)
@@ -381,6 +383,12 @@ def load_sampling_config(config_path: str | Path) -> SamplingConfig:
           resolution_m=float(cbers_acq["resolution_m"]),
           width_px=int(cbers_acq["width_px"]),
           height_px=int(cbers_acq["height_px"]),
+          cog_mirror_base_url=(
+              str(cbers_acq["cog_mirror_base_url"])
+              if cbers_acq.get("cog_mirror_base_url")
+              else None
+          ),
+          require_cog_mirror=bool(cbers_acq.get("require_cog_mirror", False)),
       ),
       sentinel=SensorAcquisitionConfig(
           collection=str(sentinel_acq["collection"]),
@@ -388,6 +396,12 @@ def load_sampling_config(config_path: str | Path) -> SamplingConfig:
           resolution_m=float(sentinel_acq["resolution_m"]),
           width_px=int(sentinel_acq["width_px"]),
           height_px=int(sentinel_acq["height_px"]),
+          cog_mirror_base_url=(
+              str(sentinel_acq["cog_mirror_base_url"])
+              if sentinel_acq.get("cog_mirror_base_url")
+              else None
+          ),
+          require_cog_mirror=bool(sentinel_acq.get("require_cog_mirror", False)),
       ),
   )
 

@@ -1123,3 +1123,320 @@ def test_vector_hygiene_and_finalize_dataset(tmp_path: Path) -> None:
   assert relabeled["reclassified_from"] == "positive"
   assert relabeled["mining_mask_source"] == "relabeled_negative_zero"
   assert int(relabeled["mining_pixel_count"]) == 0
+
+
+# 25. CBERS scene-level cache, HTTP 429 retry, local window override & cleanup
+def test_cbers_scene_cache_http429_retry_and_cleanup(tmp_path: Path, monkeypatch) -> None:
+  from acquisition.scene_cache import (
+      GDAL_RESILIENT_ENV,
+      SceneCacheManager,
+      download_file_with_retry,
+  )
+  from acquisition.stac_client import acquire_raw_window
+
+  assert "429" in GDAL_RESILIENT_ENV["GDAL_HTTP_RETRY_CODES"]
+  assert int(GDAL_RESILIENT_ENV["GDAL_HTTP_MAX_RETRY"]) >= 4
+
+  # Create a tiny valid GeoTIFF payload on disk to stream from a mocked HTTP response.
+  bounds = (5_000_000.0, 9_000_000.0, 5_003_840.0, 9_003_840.0)
+  src_tif = tmp_path / "remote_band0.tif"
+  tr = from_bounds(bounds[0] - 80.0, bounds[1] - 80.0, bounds[2] + 80.0, bounds[3] + 80.0, 100, 100)
+  with rasterio.open(
+      src_tif, "w", driver="GTiff", height=100, width=100, count=1, dtype="uint16",
+      crs="EPSG:10857", transform=tr, nodata=0,
+  ) as dst:
+    dst.write(np.full((1, 100, 100), 320, dtype=np.uint16))
+  payload_bytes = src_tif.read_bytes()
+
+  calls = {"n": 0}
+  sleeps: list[float] = []
+  monkeypatch.setattr("acquisition.scene_cache.time.sleep", lambda s: sleeps.append(float(s)))
+
+  class _FakeResp:
+    def __init__(self, status_code: int, body: bytes = b"", headers: dict[str, str] | None = None):
+      self.status_code = status_code
+      self._body = body
+      self.headers = headers or {}
+
+    def __enter__(self):
+      return self
+
+    def __exit__(self, *_):
+      return False
+
+    def raise_for_status(self):
+      if self.status_code >= 400:
+        raise RuntimeError(f"HTTP {self.status_code}")
+
+    def iter_content(self, chunk_size: int = 1024):
+      for i in range(0, len(self._body), chunk_size):
+        yield self._body[i : i + chunk_size]
+
+  def _fake_get(url, stream=True, timeout=None):
+    del url, stream, timeout
+    calls["n"] += 1
+    if calls["n"] == 1:
+      return _FakeResp(429, headers={"Retry-After": "12"})
+    return _FakeResp(200, body=payload_bytes, headers={"Content-Length": str(len(payload_bytes))})
+
+  monkeypatch.setattr("acquisition.scene_cache.requests.get", _fake_get)
+
+  run_dir = tmp_path / "run_cache_test"
+  cache = SceneCacheManager(run_dir, max_concurrent_downloads=2)
+  remote_url = "https://data.inpe.br/bdc/data/CBERS_4A_WPM_20230806_218_135_L4_BAND0.tif?token=secret"
+  staged = cache.stage_scene(
+      stac_item_id="CBERS_TEST_ITEM",
+      assets_map={"BAND0": {"href": remote_url}},
+      asset_keys=["BAND0"],
+      aoi_count=4,
+      max_attempts=3,
+      retry_wait_s=5.0,
+      stagger_s=0.0,
+  )
+  assert calls["n"] == 2
+  assert sleeps == [12.0]  # Respected Retry-After > retry_wait_s
+  assert staged["BAND0"].is_file()
+
+  # Second download call reuses cached file without another HTTP request.
+  reused = download_file_with_retry(remote_url, staged["BAND0"], retry_wait_s=1.0)
+  assert reused == staged["BAND0"]
+  assert calls["n"] == 2
+
+  # Window read via source_override_path reads locally while preserving remote href_clean.
+  rec = acquire_raw_window(
+      href=remote_url,
+      asset_key="BAND0",
+      band_code="PAN",
+      stac_asset_meta={},
+      aoi_bounds_metric=bounds,
+      aoi_crs="EPSG:10857",
+      output_path=run_dir / "raw" / "BAND0.tif",
+      run_root=run_dir,
+      source_override_path=staged["BAND0"],
+  )
+  assert rec.read_mode == "local_scene_cache_window"
+  assert rec.href_clean == "https://data.inpe.br/bdc/data/CBERS_4A_WPM_20230806_218_135_L4_BAND0.tif"
+  assert (run_dir / rec.local_path).is_file()
+
+  # Releasing the scene removes the temporary cache folder cleanly.
+  cache.release_scene("CBERS_TEST_ITEM")
+  assert cache.get_scene_assets("CBERS_TEST_ITEM") is None
+  assert not (run_dir / "_scene_cache" / "CBERS_TEST_ITEM").exists()
+
+
+# 26. AWS brazil-eosats CBERS COG mirror URL rewriting & end_exclusive derivation
+def test_aws_cbers_cog_mirror_rewrite_and_end_exclusive(tmp_path: Path, monkeypatch) -> None:
+  import yaml
+
+  from acquisition.config import load_pilot_config
+  from acquisition.stac_client import (
+      apply_cbers_cog_mirror_to_item,
+      build_cbers_cog_mirror_url,
+  )
+
+  base = "https://brazil-eosats.s3.us-west-2.amazonaws.com/CBERS4A/WPM"
+  item_id = "CBERS_4A_WPM_20250819_218_135_L4"
+  url0 = build_cbers_cog_mirror_url(item_id, "BAND0", base)
+  assert url0 == (
+      "https://brazil-eosats.s3.us-west-2.amazonaws.com/CBERS4A/WPM/"
+      "218/135/CBERS_4A_WPM_20250819_218_135_L4/CBERS_4A_WPM_20250819_218_135_L4_BAND0.tif"
+  )
+
+  monkeypatch.setattr("acquisition.stac_client._head_url_ok", lambda url, timeout_s=15.0: True)
+  item = {
+      "id": item_id,
+      "assets": {
+          "BAND0": {"href": "https://data.inpe.br/bdc/data/BAND0.tif?sig=1"},
+          "BAND1": {"href": "https://data.inpe.br/bdc/data/BAND1.tif"},
+      },
+  }
+  rewritten, applied = apply_cbers_cog_mirror_to_item(item, mirror_base_url=base)
+  assert applied is True
+  assert rewritten["assets"]["BAND0"]["href"] == url0
+  assert rewritten["assets"]["BAND0"]["original_inpe_href"] == "https://data.inpe.br/bdc/data/BAND0.tif"
+  assert rewritten["assets"]["BAND0"]["mirror_source"] == "aws_brazil_eosats"
+
+  # Verify load_pilot_config derives end_exclusive from end_date automatically.
+  cfg_path = tmp_path / "config.yaml"
+  cfg_path.write_text(
+      yaml.safe_dump({
+          "grid": {"crs": "EPSG:10857", "aoi_size_m": 3840},
+          "acquisition": {
+              "start_date": "2025-07-01",
+              "end_date": "2025-09-30",
+              "cbers": {"cog_mirror_base_url": base, "require_cog_mirror": True},
+          },
+      }),
+      encoding="utf-8",
+  )
+  cfg = load_pilot_config(cfg_path)
+  assert cfg.acquisition["start_date"] == "2025-07-01T00:00:00Z"
+  assert cfg.acquisition["end_exclusive"] == "2025-10-01T00:00:00Z"
+  assert cfg.acquisition["cbers"]["cog_mirror_base_url"] == base
+  assert cfg.acquisition["cbers"]["require_cog_mirror"] is True
+
+
+# 27. Review workspace v3 schema (dark theme, English UI, cloud_status, OUT_OF_SCOPE, locked null reason)
+def test_review_workspace_v3_english_dark_theme_and_metadata(tmp_path: Path) -> None:
+  import json
+
+  from acquisition.review_workspace import (
+      CLASS_REVIEW_OPTIONS,
+      CLOUD_STATUS_OPTIONS,
+      REJECTION_REASONS,
+      REVIEW_CONFIDENCE_OPTIONS,
+      REVIEW_TAGS,
+      TARGET_VISIBILITY_OPTIONS,
+      apply_human_review_and_masks,
+      build_review_workspace,
+  )
+
+  # Verify English schema constants.
+  assert set(CLOUD_STATUS_OPTIONS) == {
+      "clear", "haze_smoke", "cloudy", "cloud_covered", "undetermined"
+  }
+  assert "OUT_OF_SCOPE" in REJECTION_REASONS
+  assert "out_of_scope" in CLASS_REVIEW_OPTIONS
+  assert REVIEW_CONFIDENCE_OPTIONS == ("low", "medium", "high")
+  assert TARGET_VISIBILITY_OPTIONS == ("uncertain", "clear", "partial", "obstructed", "negative")
+  for required_tag in (
+      "target_near_cloud",
+      "target_partially_covered",
+      "lakes",
+      "river",
+      "agriculture",
+      "sandbank",
+      "non_forest_natural_formation",
+      "indigenous_locality",
+      "urban_area",
+      "deforestation",
+      "aquaculture",
+      "industrial",
+      "turbid_water",
+      "false_positive",
+  ):
+    assert required_tag in REVIEW_TAGS
+  assert list(REVIEW_TAGS) == sorted(REVIEW_TAGS)
+  assert "agua_turva_falso_positivo" not in REVIEW_TAGS
+
+  bounds = (5_000_000.0, 9_000_000.0, 5_003_840.0, 9_003_840.0)
+  grid = build_target_grid("AOI_V3", "sentinel", bounds, gsd_m=10.0, width=384, height=384)
+  run_dir = tmp_path / "RUN_V3"
+  meta_dir = run_dir / "metadata"
+  meta_dir.mkdir(parents=True, exist_ok=True)
+  (run_dir / "pilot_selection.json").write_text('{"case_coverage": []}', encoding="utf-8")
+
+  rows = []
+  for aoi_id, cls_c in (
+      ("AOI_V3_ACC", "positive"),
+      ("AOI_V3_OOS", "positive"),
+      ("AOI_V3_NEG", "negative"),
+  ):
+    sid = format_sample_id("sentinel", aoi_id)
+    aid = f"{sid}_A0001"
+    export_and_verify_attempt(
+        image_chw_f32=np.full((6, 384, 384), 0.22, dtype=np.float32),
+        masks=build_quality_masks(np.zeros((384, 384), dtype=bool), sensor_id="sentinel"),
+        grid=grid,
+        band_names=SENTINEL_BAND_NAMES,
+        radiometric_unit="boa_reflectance",
+        processed_dir=run_dir / "processed" / "sentinel" / sid / aid,
+        quality_dir=run_dir / "quality" / "sentinel" / sid / aid,
+    )
+    rows.append({
+        "sample_id": sid, "attempt_id": aid, "aoi_id": aoi_id, "sensor_id": "sentinel",
+        "split": "val", "group_id": "G1", "source_type": "both", "class_candidate": cls_c,
+        "pair_id": None, "is_initial_plan": True, "is_effective_attempt": True,
+        "stac_item_id": f"S2_{aoi_id}", "acquisition_datetime": "2025-08-10T14:00:00Z",
+        "attempt_status": "review_pending", "reason_code": "EXCESS_CLOUD",
+        "grid_pass": True, "finite_pass": True, "range_pass": True, "mask_pass": True,
+        "numeric_valid_fraction": 1.0, "valid_fraction": None, "cloud_fraction": None,
+        "shadow_fraction": None, "cloud_shadow_fraction": None,
+        "atmospheric_review_status": "pending", "nodata_fraction": 0.0,
+        "nodata_max_distance_m": 0.0,
+    })
+
+  pd.DataFrame(rows).to_parquet(meta_dir / "samples.parquet", index=False)
+  pd.DataFrame(rows).to_parquet(meta_dir / "attempts.parquet", index=False)
+
+  ws_dir = build_review_workspace(
+      run_dir=run_dir,
+      sample_rows=rows,
+      pair_rows=[],
+      aoi_bounds_map={"AOI_V3_ACC": bounds, "AOI_V3_OOS": bounds, "AOI_V3_NEG": bounds},
+  )
+
+  html_text = (ws_dir / "review_app.html").read_text(encoding="utf-8")
+  assert '<html lang="en" data-theme="dark">' in html_text
+  assert "Visual Review &amp; Annotation" in html_text
+  assert "null (locked — scene accepted)" in html_text
+  assert "OUT_OF_SCOPE" in html_text
+  assert "out_of_scope" in html_text
+  assert "target_near_cloud" in html_text
+  assert "turbid_water" in html_text
+  assert "false_positive" in html_text
+  assert "non_forest_natural_formation" in html_text
+  assert "sandbank" in html_text
+  assert "cloud_covered" in html_text
+  assert "haze_smoke" in html_text
+  assert "openInQgis(" in html_text
+  assert "Open in QGIS" in html_text
+  assert "zoomModalBy(" in html_text
+  assert "modalZoomLabel" in html_text
+  assert "missingForAccept(" in html_text
+  assert "missingForReject(" in html_text
+  assert "review_confidence" in html_text
+  assert "cls-pill" in html_text
+  assert "conf-pill" in html_text
+  serve_text = (ws_dir / "serve_review.py").read_text(encoding="utf-8")
+  assert "serve_review_workspace" in serve_text
+  assert (ws_dir / "workspace_config.json").is_file()
+  assert (ws_dir / "QGIS_ANNOTATION_GUIDE.md").is_file()
+
+  # Simulate accepted positive, rejected OUT_OF_SCOPE industrial, and accepted confirmed negative.
+  hr = json.loads((ws_dir / "human_review.json").read_text(encoding="utf-8"))
+  for rec in hr["samples"]:
+    if rec["aoi_id"] == "AOI_V3_ACC":
+      rec["decision"] = "accepted"
+      rec["cloud_status"] = "clear"
+      rec["rejection_reason"] = "EXCESS_CLOUD"  # Should be ignored/cleared for accepted scenes.
+      rec["candidate_class_review"] = "confirmed_positive"
+      rec["tags"] = ["visible_mining", "lakes", "river"]
+    elif rec["aoi_id"] == "AOI_V3_NEG":
+      rec["decision"] = "accepted"
+      rec["cloud_status"] = "clear"
+      rec["candidate_class_review"] = "confirmed_negative"
+      rec["target_visibility"] = "uncertain"  # Must auto-default to "negative".
+      rec["tags"] = ["agriculture", "sandbank", "non_forest_natural_formation"]
+    else:
+      rec["decision"] = "rejected"
+      rec["cloud_status"] = "haze_smoke"
+      rec["rejection_reason"] = "OUT_OF_SCOPE"
+      rec["candidate_class_review"] = "out_of_scope"
+      rec["tags"] = ["industrial", "turbid_water", "false_positive"]
+  (ws_dir / "human_review.json").write_text(json.dumps(hr), encoding="utf-8")
+
+  res = apply_human_review_and_masks(run_dir)
+  assert res["reviews_applied"] == 3
+
+  updated = pd.read_parquet(meta_dir / "samples.parquet").set_index("aoi_id")
+  acc = updated.loc["AOI_V3_ACC"]
+  assert acc["attempt_status"] == "accepted"
+  assert pd.isna(acc["reason_code"])
+  assert acc["cloud_status"] == "clear"
+  assert acc["review_confidence"] == "high"
+  assert float(acc["cloud_fraction"]) == 0.0
+  assert acc["atmospheric_review_status"] == "reviewed"
+
+  neg = updated.loc["AOI_V3_NEG"]
+  assert neg["attempt_status"] == "accepted"
+  assert neg["confirmed_class"] == "negative"
+  assert neg["target_visibility"] == "negative"
+  assert neg["review_confidence"] == "high"
+
+  oos = updated.loc["AOI_V3_OOS"]
+  assert oos["attempt_status"] == "rejected"
+  assert oos["reason_code"] == "OUT_OF_SCOPE"
+  assert oos["cloud_status"] == "haze_smoke"
+  assert oos["confirmed_class"] == "out_of_scope"
+  assert pd.isna(oos["cloud_fraction"])  # Haze/smoke without manual mask stays pending atmospheric review.

@@ -20,7 +20,7 @@ from acquisition.config import load_pilot_config
 from acquisition.finalize import finalize_dataset_from_run
 from acquisition.manifest_export import export_dualstem_manifest
 from acquisition.pipeline import run_pilot_pipeline
-from acquisition.review_workspace import apply_human_review_and_masks
+from acquisition.review_workspace import apply_human_review_and_masks, build_review_workspace
 from acquisition.test_runner import run_pytest_and_export
 
 
@@ -154,6 +154,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Optional pre-exported pytest results JSON to embed in the report.",
     )
     p_acq.add_argument(
+        "--scene-cache",
+        action="store_true",
+        help=(
+            "Download full CBERS scenes (~2.7 GB each) into temporary cache before cropping. "
+            "Disabled by default because partial 16 MB /vsicurl/ window reads (~100 MB/AOI) "
+            "are ~5x faster on INPE when <25 AOIs share a scene."
+        ),
+    )
+    p_acq.add_argument(
+        "--scene-download-workers",
+        type=int,
+        default=2,
+        help="Concurrent band downloads per staged CBERS scene when --scene-cache is set (default: 2).",
+    )
+    p_acq.add_argument(
         "--limit",
         type=int,
         default=None,
@@ -167,6 +182,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
   p_rev.add_argument("--run-dir", type=Path, required=True)
   p_rev.add_argument("--review-json", type=Path, default=None)
   p_rev.add_argument("--masks-dir", type=Path, default=None)
+
+  p_reb = sub.add_parser(
+      "rebuild-review",
+      help="Rebuild review_workspace UI/templates from an existing run without overwriting user edits.",
+  )
+  p_reb.add_argument("--run-dir", type=Path, required=True)
 
   p_fin = sub.add_parser(
       "finalize-dataset",
@@ -198,6 +219,8 @@ def main(argv: Sequence[str] | None = None) -> int:
       level=getattr(logging, args.log_level),
       format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
   )
+  logging.getLogger("rasterio.session").setLevel(logging.WARNING)
+  logging.getLogger("pyogrio._io").setLevel(logging.WARNING)
 
   cfg = load_pilot_config(args.config, args.pilot_config)
   out_base = (
@@ -257,6 +280,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         enable_substitution=False if args.no_substitute else None,
         full_dataset=is_full,
         sensor_filter=args.sensor,
+        use_cbers_scene_cache=bool(args.scene_cache),
+        scene_download_workers=args.scene_download_workers,
     )
     print(
         f"[{args.command}] DONE | run_id={summary.run_id}, gate={summary.automatic_gate}, "
@@ -276,6 +301,37 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"reviews_applied={res['reviews_applied']}, pairs_updated={res['pairs_updated']}, "
         f"gate={res['automatic_gate']}"
     )
+    return 0
+
+  if args.command == "rebuild-review":
+    import geopandas as gpd  # pylint: disable=import-outside-toplevel
+
+    run_dir = args.run_dir.expanduser().resolve()
+    meta_dir = run_dir / "metadata"
+    samples_df = pd.read_parquet(meta_dir / "samples.parquet")
+    pairs_path = meta_dir / "pairs.parquet"
+    pair_rows = pd.read_parquet(pairs_path).to_dict("records") if pairs_path.is_file() else []
+    plan_gdf = gpd.read_file(cfg.sampling_plan_gpkg)
+    aoi_bounds_map = {
+        str(r.aoi_id): tuple(r.geometry.bounds)
+        for r in plan_gdf[["aoi_id", "geometry"]].itertuples(index=False)
+    }
+    ws_dir = run_dir / "review_workspace"
+    legacy_guide = ws_dir / "INSTRUCOES_ANOTACAO_QGIS.md"
+    if legacy_guide.is_file():
+      legacy_guide.unlink()
+    hr_path = ws_dir / "human_review.json"
+    tpl_path = ws_dir / "human_review_template.json"
+    if hr_path.is_file() and tpl_path.is_file() and hr_path.read_bytes() == tpl_path.read_bytes():
+      hr_path.unlink()
+    ws_out = build_review_workspace(
+        run_dir=run_dir,
+        sample_rows=samples_df.to_dict("records"),
+        pair_rows=pair_rows,
+        aoi_bounds_map=aoi_bounds_map,
+        epsg=int(cfg.preprocessing["grid"]["epsg"]),
+    )
+    print(f"[rebuild-review] DONE | samples={len(samples_df)} -> {ws_out}")
     return 0
 
   if args.command == "finalize-dataset":

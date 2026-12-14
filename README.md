@@ -8,13 +8,17 @@
 geo-tools/
 ├── inventory/          # Geographic inventory & virtual quadtree grid (EPSG:10857)
 ├── sampling/           # Spatial grouping, MILP partitioning, STAC availability (M01–M08)
-├── acquisition/        # Pilot acquisition, preprocessing, quality & reporting (P01–P08)
+├── acquisition/        # Acquisition, preprocessing, quality & reporting (P01–P08)
+├── webtiles/           # Configurable XYZ/Quadkey dataset builder (Google, Bing, OSM, custom)
+├── review/             # Centralized multi-sensor visual review UI, server & PyQGIS launcher
 ├── raster/             # Gram-Schmidt Mode 1 (float64), IDW interpolation, spectral indexes
-├── imagery/            # Legacy STAC & web-tile utilities
+├── imagery/            # Legacy STAC & web-tile compatibility wrappers
 ├── shape/              # Vector geometry helpers
 ├── build_inventory.py  # CLI for inventory construction
-├── acquire_dataset.py  # CLI for pilot planning, execution, and report generation
-├── main.py             # Unified dispatcher (--source inventory|pilot|pilot-plan)
+├── acquire_dataset.py  # CLI for CBERS/Sentinel dataset acquisition and reporting
+├── acquire_webtiles.py # CLI for Google/Bing/OSM web-tile dataset acquisition
+├── review_dataset.py   # CLI for centralized review hub (init-config, build, serve, apply)
+├── main.py             # Unified dispatcher (--source inventory|pilot|pilot-plan|webtiles|webtiles-plan)
 └── tests/              # Automated unit and integration tests (pytest)
 ```
 
@@ -28,6 +32,45 @@ geo-tools/
   - **P04 (`geometry.py`):** Exact `EPSG:10857` target grids (`1920×1920` @ 2 m CBERS; `384×384` @ 10 m Sentinel), direct bicubic/nearest warp in `float64`, and conservative 4×4 bicubic support masks.
   - **P05–P06 (`radiometry.py`):** Verified Sentinel-2 C1 L2A `scale/offset` decoding with 5-pixel spot checks, CBERS 10-bit coding verification + classical Float64 Gram-Schmidt Mode 1 fusion (inverse + gain equivalence checks + 8 m SAM/ERGAS), exact integer 1% NoData limit, deterministic closed-disk IDW (`<= 10 m`, common donors across all bands), fixed scaling, and `[0, 1]` clipping.
   - **P07–P08 (`export.py`, `report.py`):** Separate `nodata_mask.tif`, `quality_flags.tif`, and `validity_mask.tif`, atomic GeoTIFF verification, pair geometry diagnostics, compact Markdown/JSON/CSV reports, visual review PDF plates, and a human-review gate (`READY_FOR_REVIEW` / `BLOCKED`).
+- **Centralized Visual Review & QGIS Annotation (`review/`, `review_dataset.py`):**
+  - Unifies multiple sensor runs (`Sentinel-2` + `CBERS-4A`) into a single configurable review hub via `hardlink` / `symlink` / `copy` (zero disk duplication).
+  - Configurable `aux_dir` and auxiliary reference layers (e.g. MapBiomas Mining 2025 single-color orange @ 50% opacity), XYZ basemap (Google Satellite Hybrid), and False Color (`R: NIR, G: Red, B: Green`) + exact `Min / max` PyQGIS auto-launcher.
+  - Dark-theme English web UI (`review_app.html`) with 12× interactive zoom/pan lightbox, exclusive mandatory pills (`cloud_status`, `candidate_class_review`, `review_confidence`), decision gating, and runtime settings panel.
+
+- **Web-Tile Datasets (`webtiles/`, `acquire_webtiles.py`):**
+  - Built-in XYZ and Quadkey providers for **Google** (`satellite`, `hybrid`, `roadmap`, `terrain`), **Bing** (`aerial`, `aerial_labels`, `road`), **OpenStreetMap** (`standard`, `hot`, `opentopomap`), plus arbitrary custom `url_template` providers.
+  - Inventory-driven planning from `sampling_plan.gpkg`, `inventory.gpkg`, or custom shapefiles/GeoPackages with leak-free group-exclusive `train/val/test` splits.
+  - Per-provider rate limiting, HTTP 429 retry/backoff, disk tile caching, exact target CRS warping (`EPSG:10857` / `EPSG:3857`), atomic GeoTIFF + quality mask export, `--resume`, and native `geo-tools/review` integration.
+
+## Web-Tile Datasets (`acquire_webtiles.py`)
+
+```bash
+# List built-in Google, Bing, and OSM providers/styles
+python3 acquire_webtiles.py list-providers
+
+# Generate a configurable webtiles_config.yaml template
+python3 acquire_webtiles.py init-config --output ../dataset/webtiles_config.yaml
+
+# Plan or run acquisition inside Docker (supports --providers, --zoom, --workers, --resume)
+docker compose run --rm geotools \
+  python /app/acquire_webtiles.py run --config /dataset/webtiles_config.yaml \
+  --providers google bing osm --workers 4 --resume
+```
+
+## Centralized Review Hub (`review_dataset.py`)
+
+```bash
+# 1. Build / refresh the unified multi-sensor review hub (hardlinks, inside Docker)
+docker compose run --rm geotools \
+  python /app/review_dataset.py build --config /dataset/review_config.yaml
+
+# 2. Launch the local host server (pure stdlib Python 3, launches host QGIS directly)
+python3 review_dataset.py serve --config ../dataset/review_config.yaml
+
+# 3. Apply human reviews and QGIS masks back into every source run
+docker compose run --rm geotools \
+  python /app/review_dataset.py apply --config /dataset/review_config.yaml
+```
 
 ## Running with Docker Compose
 
