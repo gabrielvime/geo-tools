@@ -160,12 +160,72 @@ BUILTIN_PROVIDERS: dict[str, dict[str, TileProviderSpec]] = {
             attribution="© OpenStreetMap contributors, SRTM, OpenTopoMap",
         ),
     },
+    "esri": {
+        "world_imagery": TileProviderSpec(
+            provider_id="esri",
+            display_name="Esri World Imagery",
+            style="world_imagery",
+            url_template=(
+                "https://server.arcgisonline.com/ArcGIS/rest/services/"
+                "World_Imagery/MapServer/tile/{z}/{y}/{x}"
+            ),
+            subdomains=(),
+            max_zoom=19,
+            default_zoom=17,
+            default_rps=6.0,
+            default_headers={"User-Agent": DEFAULT_BROWSER_UA},
+            attribution="Esri, Maxar, Earthstar Geographics",
+        ),
+        "world_topo": TileProviderSpec(
+            provider_id="esri",
+            display_name="Esri World Topographic",
+            style="world_topo",
+            url_template=(
+                "https://server.arcgisonline.com/ArcGIS/rest/services/"
+                "World_Topo_Map/MapServer/tile/{z}/{y}/{x}"
+            ),
+            subdomains=(),
+            max_zoom=19,
+            default_zoom=16,
+            default_rps=6.0,
+            default_headers={"User-Agent": DEFAULT_BROWSER_UA},
+            attribution="Esri",
+        ),
+    },
+    "carto": {
+        "positron": TileProviderSpec(
+            provider_id="carto",
+            display_name="CARTO Positron",
+            style="positron",
+            url_template="https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png",
+            subdomains=("a", "b", "c", "d"),
+            max_zoom=19,
+            default_zoom=16,
+            default_rps=6.0,
+            default_headers={"User-Agent": DEFAULT_BROWSER_UA},
+            attribution="© OpenStreetMap contributors, © CARTO",
+        ),
+        "dark_matter": TileProviderSpec(
+            provider_id="carto",
+            display_name="CARTO Dark Matter",
+            style="dark_matter",
+            url_template="https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png",
+            subdomains=("a", "b", "c", "d"),
+            max_zoom=19,
+            default_zoom=16,
+            default_rps=6.0,
+            default_headers={"User-Agent": DEFAULT_BROWSER_UA},
+            attribution="© OpenStreetMap contributors, © CARTO",
+        ),
+    },
 }
 
 DEFAULT_STYLE_BY_PROVIDER: dict[str, str] = {
     "google": "satellite",
     "bing": "aerial",
     "osm": "standard",
+    "esri": "world_imagery",
+    "carto": "positron",
 }
 
 

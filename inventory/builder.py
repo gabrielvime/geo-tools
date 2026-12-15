@@ -1322,5 +1322,11 @@ def build_modular_inventory(config: ModularInventoryConfig) -> ModularInventoryR
       json.dumps(report.to_dict(), indent=2, ensure_ascii=False) + "\n",
       encoding="utf-8",
   )
+  try:
+    from inventory.manifest import scan_and_build_inventory_main  # pylint: disable=import-outside-toplevel
+
+    scan_and_build_inventory_main(out_dir, save=True)
+  except Exception as exc:  # pylint: disable=broad-except
+    logger.warning("Could not write inventory_main.json: %s", exc)
   logger.info("\n%s", report.summary_text())
   return report

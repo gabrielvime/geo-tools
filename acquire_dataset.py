@@ -18,10 +18,18 @@ import pandas as pd
 
 from acquisition.config import load_pilot_config
 from acquisition.finalize import finalize_dataset_from_run
+from acquisition.hub_server import serve_acquisition_hub
 from acquisition.manifest_export import export_dualstem_manifest
 from acquisition.pipeline import run_pilot_pipeline
+from acquisition.presets import list_acquisition_presets
 from acquisition.review_workspace import apply_human_review_and_masks, build_review_workspace
 from acquisition.test_runner import run_pytest_and_export
+from acquisition.unified_config import (
+    create_default_unified_config,
+    load_unified_config,
+    save_unified_config,
+)
+from acquisition.unified_engine import run_unified_acquisition
 
 
 def _default_output_base(config_path: Path, cfg_output_dir: str) -> Path:
@@ -43,8 +51,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
   parser.add_argument(
       "--config",
       type=Path,
-      required=True,
-      help="Path to inventory/config.yaml (read-only).",
+      default=None,
+      help="Path to inventory/config.yaml (for P01-P08 commands) or acquisition_config.yaml.",
   )
   parser.add_argument(
       "--pilot-config",
@@ -210,6 +218,41 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
   p_exp.add_argument("--only-accepted", action="store_true")
   p_exp.add_argument("--check-files", action="store_true")
 
+  # Unified configurable STAC + XYZ acquisition subcommands & Hub
+  sub.add_parser(
+      "list-presets",
+      help="List built-in STAC and XYZ/Quadkey satellite & tile presets.",
+  )
+
+  p_uinit = sub.add_parser(
+      "init-config",
+      help="Generate a portable unified STAC + XYZ acquisition_config.yaml template.",
+  )
+  p_uinit.add_argument("--output", type=Path, required=True)
+  p_uinit.add_argument("--output-dir", type=str, default="acquisition_runs")
+
+  for u_cmd, u_help in (
+      ("plan", "Dry-run unified STAC + XYZ acquisition plan (pilot or full)."),
+      ("run", "Run unified STAC + XYZ acquisition with concurrency, previews, and reports."),
+  ):
+    p_u = sub.add_parser(u_cmd, help=u_help)
+    p_u.add_argument("--config", dest="sub_config", type=Path, default=None)
+    p_u.add_argument("--run-id", type=str, default=None)
+    p_u.add_argument("--pilot", action="store_true", help="Force pilot subset mode.")
+    p_u.add_argument("--full", action="store_true", help="Force full dataset mode.")
+    p_u.add_argument("--workers", type=int, default=None)
+    p_u.add_argument("--resume", action="store_true")
+    p_u.add_argument("--limit", type=int, default=None)
+
+  p_serve = sub.add_parser(
+      "serve",
+      help="Launch the local interactive Acquisition Hub web UI (STAC + XYZ).",
+  )
+  p_serve.add_argument("--workspace", type=Path, default=None)
+  p_serve.add_argument("--config", dest="sub_config", type=Path, default=None)
+  p_serve.add_argument("--host", type=str, default="127.0.0.1")
+  p_serve.add_argument("--port", type=int, default=8767)
+
   return parser.parse_args(argv)
 
 
@@ -221,6 +264,59 @@ def main(argv: Sequence[str] | None = None) -> int:
   )
   logging.getLogger("rasterio.session").setLevel(logging.WARNING)
   logging.getLogger("pyogrio._io").setLevel(logging.WARNING)
+
+  if args.command == "list-presets":
+    print(f"{'PRESET_ID':20s} {'PROTO':6s} {'SENSOR':10s} {'GSD_M':>6s}  DISPLAY_NAME")
+    for preset in list_acquisition_presets():
+      print(
+          f"{preset.preset_id:20s} {preset.protocol:6s} {preset.sensor_id:10s} "
+          f"{preset.default_gsd_m:6.1f}  {preset.display_name}"
+      )
+    return 0
+
+  if args.command == "init-config":
+    out_p = args.output.expanduser().resolve()
+    u_cfg = create_default_unified_config(output_dir=args.output_dir, base_dir=out_p.parent)
+    saved = save_unified_config(u_cfg, out_p)
+    print(f"[acquisition init-config] Created {saved}")
+    return 0
+
+  if args.command == "serve":
+    cfg_p = getattr(args, "sub_config", None) or args.config
+    serve_acquisition_hub(
+        workspace_dir=args.workspace,
+        config_path=cfg_p,
+        host=args.host,
+        port=args.port,
+    )
+    return 0
+
+  if args.command in ("plan", "run"):
+    cfg_p = getattr(args, "sub_config", None) or args.config
+    if cfg_p is None:
+      raise ValueError("--config is required for unified plan/run.")
+    u_cfg = load_unified_config(cfg_p)
+    if args.output_dir is not None:
+      u_cfg.output_dir = args.output_dir.expanduser().resolve()
+    pilot_ovr = True if args.pilot else (False if args.full else None)
+    summary = run_unified_acquisition(
+        u_cfg,
+        run_id=args.run_id,
+        plan_only=(args.command == "plan"),
+        pilot_override=pilot_ovr,
+        workers_override=args.workers,
+        resume_override=True if args.resume else None,
+        limit=args.limit,
+    )
+    print(
+        f"[acquisition {args.command}] {summary.status.upper()} | run_id={summary.run_id}, "
+        f"planned={summary.planned_images}, ok={summary.succeeded}, rejected={summary.rejected}, "
+        f"failed={summary.failed} -> {summary.run_dir}"
+    )
+    return 0
+
+  if args.config is None:
+    raise ValueError(f"--config is required for command {args.command!r}.")
 
   cfg = load_pilot_config(args.config, args.pilot_config)
   out_base = (

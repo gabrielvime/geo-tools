@@ -145,3 +145,6 @@ pip-selfcheck.json
 
 ### SHAPES ###
 *.zip
+
+### Local environment secrets ###
+.env

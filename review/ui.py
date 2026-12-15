@@ -977,6 +977,16 @@ let GOALS = (() => {{
 }})();
 
 const SESSION_COMPLETIONS = [];
+const SESSION_COMPLETED_SIDS = new Set();
+const MODIFIED_SIDS = new Set();
+let MASK_COUNTS = {{}};
+let SERVER_SYNCED = false;
+
+function recordSessionCompletion(sid) {{
+  if (!sid || SESSION_COMPLETED_SIDS.has(sid)) return;
+  SESSION_COMPLETED_SIDS.add(sid);
+  SESSION_COMPLETIONS.push(Date.now());
+}}
 
 function getEffectiveClass(it, rev) {{
   const cr = (rev && rev.candidate_class_review) || "pending";
@@ -1238,33 +1248,38 @@ async function copyPairMask(targetSid, overwrite = false) {{
   }}
 }}
 
+function buildSampleRecord(sid) {{
+  const it = ITEM_BY_SID[sid];
+  if (!it) return null;
+  const rev = normalizeSampleReview(Object.assign({{}}, STATE.by_sample[it.sample_id]), it);
+  const dec = rev.decision || "pending";
+  return Object.assign({{
+    sample_id: it.sample_id,
+    aoi_id: it.aoi_id,
+    sensor_id: it.sensor_id,
+    split: it.split,
+    class_candidate: it.class_candidate,
+    pair_id: it.pair_id,
+    stac_item_id: it.stac_item_id,
+    source_run: it.source_run || ""
+  }}, rev, {{
+    decision: dec,
+    rejected: dec === "rejected",
+    review_status: dec === "accepted" ? "approved" : dec,
+    cloud_status: rev.cloud_status || "undetermined",
+    no_clouds: rev.cloud_status === "clear",
+    review_confidence: BOOTSTRAP.confidence_options.includes(rev.review_confidence) ? rev.review_confidence : null,
+    rejection_reason: dec === "accepted" ? null : (rev.rejection_reason || null)
+  }});
+}}
+
 function buildExportPayload() {{
   return {{
     run_id: BOOTSTRAP.run_id,
     updated_at_utc: new Date().toISOString(),
     review_meta: STATE.review_meta,
-    samples: BOOTSTRAP.items.map(it => {{
-      const rev = normalizeSampleReview(Object.assign({{}}, STATE.by_sample[it.sample_id]), it);
-      const dec = rev.decision || "pending";
-      return Object.assign({{
-        sample_id: it.sample_id,
-        aoi_id: it.aoi_id,
-        sensor_id: it.sensor_id,
-        split: it.split,
-        class_candidate: it.class_candidate,
-        pair_id: it.pair_id,
-        stac_item_id: it.stac_item_id,
-        source_run: it.source_run || ""
-      }}, rev, {{
-        decision: dec,
-        rejected: dec === "rejected",
-        review_status: dec === "accepted" ? "approved" : dec,
-        cloud_status: rev.cloud_status || "undetermined",
-        no_clouds: rev.cloud_status === "clear",
-        review_confidence: BOOTSTRAP.confidence_options.includes(rev.review_confidence) ? rev.review_confidence : null,
-        rejection_reason: dec === "accepted" ? null : (rev.rejection_reason || null)
-      }});
-    }})
+    explicitly_modified: Array.from(MODIFIED_SIDS),
+    samples: BOOTSTRAP.items.map(it => buildSampleRecord(it.sample_id))
   }};
 }}
 
@@ -1291,12 +1306,12 @@ function renderStats() {{
 
   const boxesHtml = [];
   for (const s of SENSORS_PRESENT) {{
-    let sAcc = 0, sGoal = 0, sRej = 0;
+    let sAccRaw = 0, sCapped = 0, sGoal = 0, sRej = 0;
     for (const it of BOOTSTRAP.items) {{
       if (it.sensor_id !== s) continue;
       const d = (STATE.by_sample[it.sample_id] || {{}}).decision || "pending";
       if (d === "rejected") sRej++;
-      else if (d === "accepted") sAcc++;
+      else if (d === "accepted") sAccRaw++;
     }}
     const rowsHtml = [];
     for (const sp of SPLITS_ORDER) {{
@@ -1304,37 +1319,47 @@ function renderStats() {{
       const gNeg = (GOALS[s] && GOALS[s][sp] && GOALS[s][sp].neg) || 0;
       const aPos = (qSets.acceptedCounts[s][sp] && qSets.acceptedCounts[s][sp].pos) || 0;
       const aNeg = (qSets.acceptedCounts[s][sp] && qSets.acceptedCounts[s][sp].neg) || 0;
-      const aOth = (qSets.acceptedCounts[s][sp] && qSets.acceptedCounts[s][sp].other) || 0;
       const pPos = (qSets.pendingBuckets[s][sp] && qSets.pendingBuckets[s][sp].pos.length) || 0;
       const pNeg = (qSets.pendingBuckets[s][sp] && qSets.pendingBuckets[s][sp].neg.length) || 0;
+      const cPos = Math.min(aPos, gPos);
+      const cNeg = Math.min(aNeg, gNeg);
+      const extraPos = Math.max(0, aPos - gPos);
+      const extraNeg = Math.max(0, aNeg - gNeg);
       sGoal += gPos + gNeg;
+      sCapped += cPos + cNeg;
       totalGoal += gPos + gNeg;
-      totalAcceptedForGoal += Math.min(aPos, gPos) + Math.min(aNeg, gNeg);
+      totalAcceptedForGoal += cPos + cNeg;
 
       const posCls = aPos >= gPos && gPos > 0 ? "cell-done" : (aPos + pPos < gPos ? "cell-short" : "");
       const negCls = aNeg >= gNeg && gNeg > 0 ? "cell-done" : (aNeg + pNeg < gNeg ? "cell-short" : "");
-      const rowTot = aPos + aNeg + aOth;
+      const rowCapped = cPos + cNeg;
+      const rowExtra = extraPos + extraNeg;
       const rowGoal = gPos + gNeg;
+      const posSub = extraPos > 0 ? `+${{extraPos}} extra` : `pool: ${{pPos}}`;
+      const negSub = extraNeg > 0 ? `+${{extraNeg}} extra` : `pool: ${{pNeg}}`;
       rowsHtml.push(`
         <tr>
           <td class="row-lbl">${{sp}}</td>
-          <td class="cell-click ${{posCls}}" onclick="quickFilterCell('${{s}}','${{sp}}','pos')" title="Click to filter | Accepted: ${{aPos}} / Goal: ${{gPos}} | Pending pool: ${{pPos}}">
-            ${{aPos}} / ${{gPos}}<span class="cnt-sub">pool: ${{pPos}}</span>
+          <td class="cell-click ${{posCls}}" onclick="quickFilterCell('${{s}}','${{sp}}','pos')" title="Click to filter | Counted: ${{cPos}} / ${{gPos}} (total annotated: ${{aPos}}, extra: ${{extraPos}}, pool: ${{pPos}})">
+            ${{cPos}} / ${{gPos}}<span class="cnt-sub">${{posSub}}</span>
           </td>
-          <td class="cell-click ${{negCls}}" onclick="quickFilterCell('${{s}}','${{sp}}','neg')" title="Click to filter | Accepted: ${{aNeg}} / Goal: ${{gNeg}} | Pending pool: ${{pNeg}}">
-            ${{aNeg}} / ${{gNeg}}<span class="cnt-sub">pool: ${{pNeg}}</span>
+          <td class="cell-click ${{negCls}}" onclick="quickFilterCell('${{s}}','${{sp}}','neg')" title="Click to filter | Counted: ${{cNeg}} / ${{gNeg}} (total annotated: ${{aNeg}}, extra: ${{extraNeg}}, pool: ${{pNeg}})">
+            ${{cNeg}} / ${{gNeg}}<span class="cnt-sub">${{negSub}}</span>
           </td>
-          <td>${{rowTot}} / ${{rowGoal}}</td>
+          <td title="Counted toward goal: ${{rowCapped}} / ${{rowGoal}} (extra not counted: ${{rowExtra}})">
+            ${{rowCapped}} / ${{rowGoal}}${{rowExtra > 0 ? `<span class="cnt-sub">+${{rowExtra}} extra</span>` : ""}}
+          </td>
         </tr>
       `);
     }}
-    const sPct = Math.min(100, (sAcc / Math.max(1, sGoal)) * 100);
+    const sPct = Math.min(100, (sCapped / Math.max(1, sGoal)) * 100);
+    const sExtra = Math.max(0, sAccRaw - sCapped);
     const boxCls = s === "sentinel" ? "s2" : (s === "cbers" ? "cb" : "");
     boxesHtml.push(`
       <div class="sensor-box ${{boxCls}}">
         <div class="sensor-box-head">
           <span class="sensor-box-title">${{SENSOR_DISPLAY[s] || s.toUpperCase()}}</span>
-          <span class="sensor-box-meta"><b>${{sAcc}} / ${{sGoal}}</b> (${{sPct.toFixed(1)}}%) · Rej: ${{sRej}}</span>
+          <span class="sensor-box-meta" title="Extra annotations above cell goals are excluded from goal count"><b>${{sCapped}} / ${{sGoal}}</b> (${{sPct.toFixed(1)}}%)${{sExtra > 0 ? ` · +${{sExtra}} extra` : ""}} · Rej: ${{sRej}}</span>
         </div>
         <div class="prog-bar-wrap"><div class="prog-bar-fill" style="width: ${{sPct.toFixed(1)}}%"></div></div>
         <table class="cnt-table">
@@ -1353,7 +1378,8 @@ function renderStats() {{
       pairsDone++;
     }}
   }}
-  const overallPct = Math.min(100, (acc / Math.max(1, totalGoal)) * 100);
+  const overallPct = Math.min(100, (totalAcceptedForGoal / Math.max(1, totalGoal)) * 100);
+  const totalExtra = Math.max(0, acc - totalAcceptedForGoal);
   const remainingToGoal = Math.max(0, totalGoal - totalAcceptedForGoal);
   let paceLine = `Session: <b>+${{SESSION_COMPLETIONS.length}}</b> (pace after 2 decisions)`;
   if (SESSION_COMPLETIONS.length >= 2) {{
@@ -1367,7 +1393,7 @@ function renderStats() {{
     <div class="sensor-box summary">
       <div class="sensor-box-head">
         <span class="sensor-box-title">Overall &amp; Replacement Queue</span>
-        <span class="sensor-box-meta"><b>${{acc}} / ${{totalGoal}}</b> (${{overallPct.toFixed(1)}}%)</span>
+        <span class="sensor-box-meta" title="Total accepted including extras: ${{acc}}"><b>${{totalAcceptedForGoal}} / ${{totalGoal}}</b> (${{overallPct.toFixed(1)}}%)${{totalExtra > 0 ? ` · +${{totalExtra}} extra` : ""}}</span>
       </div>
       <div class="prog-bar-wrap"><div class="prog-bar-fill" style="width: ${{overallPct.toFixed(1)}}%"></div></div>
       <div class="summary-lines">
@@ -1553,6 +1579,10 @@ function renderCards() {{
     const copyPairBtnHtml = (partner && it.class_candidate !== "negative")
       ? `<button class="pair-copy-btn" onclick="copyPairMask('${{it.sample_id}}')" title="Copy mining_mask.gpkg polygons from ${{partner.sample_id}}">Copy mask from ${{partner.sensor_id.toUpperCase()}}</button>`
       : "";
+    const mcInfo = MASK_COUNTS[it.sample_id] || null;
+    const maskBadgeHtml = (mcInfo && (mcInfo.mining_polygons > 0 || mcInfo.cloud_polygons > 0))
+      ? `<span class="badge ${{dec === "accepted" ? "pos" : "sub"}}" title="Drawn QGIS vector polygons detected on disk">${{mcInfo.mining_polygons > 0 ? `QGIS: ${{mcInfo.mining_polygons}} mining` : ""}}${{mcInfo.mining_polygons > 0 && mcInfo.cloud_polygons > 0 ? " + " : ""}}${{mcInfo.cloud_polygons > 0 ? `${{mcInfo.cloud_polygons}} cloud` : ""}}</span>`
+      : "";
     card.innerHTML = `
       <div class="card-head">
         <div class="sid">${{it.sample_id}} <span class="stac-sub">(${{it.stac_item_id}})</span></div>
@@ -1560,6 +1590,7 @@ function renderCards() {{
           <span class="badge ${{it.sensor_id}}">${{it.sensor_id.toUpperCase()}}</span>
           <span class="badge">${{it.split}}</span>
           <span class="badge ${{it.class_candidate === "positive" ? "pos" : "neg"}}">${{it.class_candidate}} (${{it.source_type}})</span>
+          ${{maskBadgeHtml}}
           ${{it.pair_id ? `<span class="badge pair">${{it.pair_id}}</span>` : ""}}
           ${{it.scene_substituted ? `<span class="badge sub">SCENE SUBSTITUTED</span>` : ""}}
           <span class="badge">Date: ${{it.acquisition_datetime.slice(0,10)}}</span>
@@ -1947,7 +1978,7 @@ document.getElementById("cards").addEventListener("change", (ev) => {{
     rev.rejected = (el.value === "rejected");
     rev.review_status = (el.value === "accepted") ? "approved" : el.value;
     if (prevDecision === "pending" && el.value !== "pending") {{
-      SESSION_COMPLETIONS.push(Date.now());
+      recordSessionCompletion(sid);
     }}
     if (el.value === "accepted") {{
       rev.rejection_reason = null;
@@ -1959,6 +1990,9 @@ document.getElementById("cards").addEventListener("change", (ev) => {{
       if (rev.cloud_status !== "cloud_covered") {{
         rev.target_visibility = "negative";
       }}
+      triggerAutoSave = true;
+    }} else {{
+      // Explicitly reverted to pending — also persist this change to disk.
       triggerAutoSave = true;
     }}
     renderCards();
@@ -1993,7 +2027,7 @@ document.getElementById("cards").addEventListener("change", (ev) => {{
       rev.rejected = true;
       rev.review_status = "rejected";
       if (!rev.rejection_reason) rev.rejection_reason = "EXCESS_CLOUD";
-      if (prevDecision === "pending") SESSION_COMPLETIONS.push(Date.now());
+      if (prevDecision === "pending") recordSessionCompletion(sid);
       triggerAutoSave = true;
     }}
     renderCards();
@@ -2017,17 +2051,25 @@ document.getElementById("cards").addEventListener("change", (ev) => {{
   }} else {{
     rev[el.dataset.field] = el.value;
   }}
+  MODIFIED_SIDS.add(sid);
   persistLocal();
-  if (triggerAutoSave && AUTO_SAVE_ENABLED) {{
-    saveReviewToServer(true);
+  if (AUTO_SAVE_ENABLED) {{
+    saveSingleSampleToServer(sid, !triggerAutoSave);
   }}
 }});
 
+let _noteSaveTimers = {{}};
 document.getElementById("cards").addEventListener("input", (ev) => {{
   const el = ev.target;
   if (el.tagName === "TEXTAREA" && el.dataset.sid) {{
-    STATE.by_sample[el.dataset.sid][el.dataset.field] = el.value;
+    const sid = el.dataset.sid;
+    STATE.by_sample[sid][el.dataset.field] = el.value;
+    MODIFIED_SIDS.add(sid);
     persistLocal();
+    if (AUTO_SAVE_ENABLED) {{
+      clearTimeout(_noteSaveTimers[sid]);
+      _noteSaveTimers[sid] = setTimeout(() => saveSingleSampleToServer(sid, true), 450);
+    }}
   }}
 }});
 
@@ -2088,6 +2130,33 @@ chkAutoSave.addEventListener("change", () => {{
 let _saveInFlight = false;
 let _saveQueued = false;
 
+async function saveSingleSampleToServer(sid, silent = false) {{
+  const rec = buildSampleRecord(sid);
+  if (!rec) return;
+  try {{
+    const resp = await fetch("/api/review-sample", {{
+      method: "POST",
+      headers: {{ "Content-Type": "application/json" }},
+      body: JSON.stringify({{ sample: rec, review_meta: STATE.review_meta }})
+    }});
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    MODIFIED_SIDS.delete(sid);
+    if (!silent) {{
+      const ts = new Date().toLocaleTimeString([], {{ hour: "2-digit", minute: "2-digit", second: "2-digit" }});
+      toast(`Saved ${{sid}} to disk (${{ts}})`);
+    }}
+    try {{
+      if (window.parent && window.parent !== window) {{
+        window.parent.postMessage({{ type: "geotools:reviewUpdated", sample_id: sid }}, "*");
+      }}
+    }} catch (e) {{}}
+  }} catch (e) {{
+    if (!silent) {{
+      toast("Auto-save failed (local server offline — use Download JSON).");
+    }}
+  }}
+}}
+
 async function saveReviewToServer(isAuto = false) {{
   if (_saveInFlight) {{
     _saveQueued = true;
@@ -2101,6 +2170,7 @@ async function saveReviewToServer(isAuto = false) {{
       body: JSON.stringify(buildExportPayload())
     }});
     if (!resp.ok) throw new Error("HTTP " + resp.status);
+    MODIFIED_SIDS.clear();
     const ts = new Date().toLocaleTimeString([], {{ hour: "2-digit", minute: "2-digit", second: "2-digit" }});
     toast(isAuto ? `Auto-saved to disk (${{ts}})` : `Saved to human_review.json & CSV (${{ts}})!`);
   }} catch (e) {{
@@ -2113,6 +2183,36 @@ async function saveReviewToServer(isAuto = false) {{
       _saveQueued = false;
       saveReviewToServer(isAuto);
     }}
+  }}
+}}
+
+async function syncStateFromServer() {{
+  try {{
+    const resp = await fetch("/api/review-state", {{ cache: "no-store" }});
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    const data = await resp.json();
+    if (data && data.ok && data.review) {{
+      const revDoc = data.review;
+      if (revDoc.review_meta && typeof revDoc.review_meta === "object") {{
+        Object.assign(STATE.review_meta, revDoc.review_meta);
+        revInp.value = STATE.review_meta.reviewer_id || "";
+        decSel.value = STATE.review_meta.decision || "PENDING";
+      }}
+      for (const s of (revDoc.samples || [])) {{
+        if (s && s.sample_id && STATE.by_sample[s.sample_id]) {{
+          STATE.by_sample[s.sample_id] = normalizeSampleReview(
+            Object.assign({{}}, STATE.by_sample[s.sample_id], s),
+            ITEM_BY_SID[s.sample_id]
+          );
+        }}
+      }}
+      MASK_COUNTS = data.mask_counts || {{}};
+      SERVER_SYNCED = true;
+      persistLocal();
+      renderCards();
+    }}
+  }} catch (e) {{
+    SERVER_SYNCED = true;
   }}
 }}
 
@@ -2170,6 +2270,7 @@ document.getElementById("importFile").addEventListener("change", async (ev) => {
 
 renderStats();
 renderCards();
+syncStateFromServer();
 </script>
 </body>
 </html>

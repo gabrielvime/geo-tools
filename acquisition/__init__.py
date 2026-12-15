@@ -24,6 +24,7 @@ from acquisition.geometry import (
     compute_conservative_support_mask,
     compute_source_valid_mask,
 )
+from acquisition.hub_server import make_acquisition_hub_handler, serve_acquisition_hub
 from acquisition.manifest_export import (
     DUALSTEM_MANIFEST_COLUMNS,
     export_dualstem_manifest,
@@ -40,6 +41,14 @@ from acquisition.pilot import (
     sort_manifest_by_order,
 )
 from acquisition.pipeline import PilotRunSummary, run_pilot_pipeline
+from acquisition.presets import (
+    ALL_PRESETS,
+    STAC_PRESETS,
+    XYZ_PRESETS,
+    AcquisitionPreset,
+    get_acquisition_preset,
+    list_acquisition_presets,
+)
 from acquisition.radiometry import (
     CBERS_BAND_NAMES,
     SENTINEL_BAND_NAMES,
@@ -62,6 +71,24 @@ from acquisition.stac_client import (
     compute_native_window_with_halo,
     inspect_cloud_metadata,
     resolve_and_archive_stac_item,
+)
+from acquisition.unified_config import (
+    ExecutionConfig,
+    InventoryInputConfig,
+    OutputOptionsConfig,
+    PilotOptionsConfig,
+    ProviderTargetConfig,
+    UnifiedAcquisitionConfig,
+    create_default_unified_config,
+    load_unified_config,
+    save_unified_config,
+)
+from acquisition.unified_engine import (
+    AcquisitionProgress,
+    UnifiedRunSummary,
+    inspect_inventory_manifest,
+    plan_unified_acquisition,
+    run_unified_acquisition,
 )
 
 __all__ = [

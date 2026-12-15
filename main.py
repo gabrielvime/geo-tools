@@ -3,8 +3,28 @@
 from __future__ import annotations
 
 import argparse
+import os
+import sys
 from pathlib import Path
 from typing import Sequence
+
+
+def _maybe_reexec_local_venv() -> None:
+  """Transparently delegates to `geo-tools/.venv/bin/python` when available."""
+  if os.environ.get("GEOTOOLS_NO_VENV_REEXEC") == "1":
+    return
+  venv_py = Path(__file__).resolve().parent / ".venv" / "bin" / "python"
+  if not venv_py.is_file():
+    return
+  try:
+    if Path(sys.executable).resolve() != venv_py.resolve():
+      os.execv(str(venv_py), [str(venv_py), str(Path(__file__).resolve()), *sys.argv[1:]])
+  except OSError:
+    return
+
+
+if __name__ == "__main__":
+  _maybe_reexec_local_venv()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -17,16 +37,19 @@ def main(argv: Sequence[str] | None = None) -> int:
       type=str,
       required=True,
       choices=[
+          "hub",
           "inventory",
           "inventory-hub",
+          "acquisition-hub",
+          "acquire",
           "pilot",
           "pilot-plan",
           "webtiles",
           "webtiles-plan",
       ],
       help=(
-          "Execution target: inventory, inventory-hub, pilot, pilot-plan, "
-          "webtiles, or webtiles-plan."
+          "Execution target: hub, inventory, inventory-hub, acquisition-hub, acquire, "
+          "pilot, pilot-plan, webtiles, or webtiles-plan."
       ),
   )
   parser.add_argument(
@@ -84,6 +107,16 @@ def main(argv: Sequence[str] | None = None) -> int:
   )
   args = parser.parse_args(argv)
 
+  if args.source == "hub":
+    from launch_hub import main as hub_main  # pylint: disable=import-outside-toplevel
+
+    hub_args = ["--host", str(args.host), "--port", str(args.port)]
+    if args.config is not None:
+      hub_args += ["--config", str(args.config)]
+    if args.output_dir is not None:
+      hub_args += ["--workspace", str(args.output_dir)]
+    return hub_main(hub_args)
+
   if args.source == "inventory-hub":
     from build_inventory import main as build_inventory_main  # pylint: disable=import-outside-toplevel
 
@@ -92,8 +125,30 @@ def main(argv: Sequence[str] | None = None) -> int:
       hub_args += ["--config", str(args.config)]
     return build_inventory_main(hub_args)
 
+  if args.source == "acquisition-hub":
+    from acquire_dataset import main as acquire_main  # pylint: disable=import-outside-toplevel
+
+    hub_args = ["serve", "--host", str(args.host), "--port", str(args.port)]
+    if args.config is not None:
+      hub_args += ["--config", str(args.config)]
+    return acquire_main(hub_args)
+
   if args.config is None:
     parser.error("--config is required for this --source target.")
+
+  if args.source == "acquire":
+    from acquire_dataset import main as acquire_main  # pylint: disable=import-outside-toplevel
+
+    cli_args = ["run", "--config", str(args.config)]
+    if args.run_id is not None:
+      cli_args += ["--run-id", str(args.run_id)]
+    if args.workers is not None:
+      cli_args += ["--workers", str(args.workers)]
+    if args.resume:
+      cli_args.append("--resume")
+    if args.limit is not None:
+      cli_args += ["--limit", str(args.limit)]
+    return acquire_main(cli_args)
 
   if args.source == "inventory":
     from build_inventory import main as build_inventory_main  # pylint: disable=import-outside-toplevel

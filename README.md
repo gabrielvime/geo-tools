@@ -6,17 +6,19 @@
 
 ```text
 geo-tools/
-├── inventory/          # Configurable, satellite-agnostic inventory builder, quadtree grid & Hub UI
+├── hub/                # Unified geo-tools Studio Hub (Inventory + Acquisition + Review + Assistant sidebar)
+├── inventory/          # Configurable, satellite-agnostic inventory builder, MapBiomas connectors & Hub UI
 ├── sampling/           # Spatial grouping, MILP partitioning, STAC availability (M01–M08)
-├── acquisition/        # Acquisition, preprocessing, quality & reporting (P01–P08)
-├── webtiles/           # Configurable XYZ/Quadkey dataset builder (Google, Bing, OSM, custom)
+├── acquisition/        # Unified STAC + XYZ acquisition, preprocessing, quality, reporting & Hub UI
+├── webtiles/           # Configurable XYZ/Quadkey dataset builder (Google, Bing, OSM, Esri, CARTO)
 ├── review/             # Centralized multi-sensor visual review UI, server & PyQGIS launcher
 ├── raster/             # Gram-Schmidt Mode 1 (float64), IDW interpolation, spectral indexes
-├── build_inventory.py  # CLI for inventory hub, inspection, config generation & builds
-├── acquire_dataset.py  # CLI for CBERS/Sentinel dataset acquisition and reporting
+├── launch_hub.py       # CLI for the unified single-port geo-tools Studio Hub
+├── build_inventory.py  # CLI for inventory hub, MapBiomas connectors, inspection & builds
+├── acquire_dataset.py  # CLI for unified STAC/XYZ acquisition, hub, pilot & reporting
 ├── acquire_webtiles.py # CLI for Google/Bing/OSM web-tile dataset acquisition
 ├── review_dataset.py   # CLI for centralized review hub (init-config, build, serve, apply)
-├── main.py             # Unified dispatcher (--source inventory|inventory-hub|pilot|pilot-plan|webtiles|webtiles-plan)
+├── main.py             # Unified dispatcher (--source hub|inventory|inventory-hub|acquisition-hub|acquire|pilot|webtiles)
 └── tests/              # Automated unit and integration tests (pytest)
 ```
 
@@ -44,79 +46,100 @@ geo-tools/
   - Inventory-driven planning from `sampling_plan.gpkg`, `inventory.gpkg`, or custom shapefiles/GeoPackages with leak-free group-exclusive `train/val/test` splits.
   - Per-provider rate limiting, HTTP 429 retry/backoff, disk tile caching, exact target CRS warping (`EPSG:10857` / `EPSG:3857`), atomic GeoTIFF + quality mask export, `--resume`, and native `geo-tools/review` integration.
 
+## Unified geo-tools Studio Hub (`launch_hub.py`)
+
+`geo-tools` runs natively on the host machine (via `./.venv`, with direct access to all local files and native host QGIS + installed plugins). `docker-compose.yml` is reserved exclusively for the future isolated AI Assistant service.
+
+```bash
+# Launch all modules (Inventory, Acquisition, Review with native QGIS, Consolidation + AI Assistant sidebar)
+python3 launch_hub.py
+
+# Or with explicit workspace / project name
+python3 launch_hub.py --workspace ../dataset --project-name "Amazon Mining" --host 127.0.0.1 --port 8760
+
+# Regenerate a clean local geotools_config.yaml if needed
+python3 launch_hub.py init-config
+```
+
 ## Inventory Hub (`build_inventory.py`)
 
 ```bash
-# Launch the interactive Inventory Hub web UI (default http://127.0.0.1:8766/)
-docker compose run --rm geotools \
-  python /app/build_inventory.py serve --workspace /inventory --host 127.0.0.1 --port 8766
+# Launch the standalone Inventory Hub web UI (default http://127.0.0.1:8766/)
+.venv/bin/python build_inventory.py serve --workspace ../inventory --host 127.0.0.1 --port 8766
 
 # Generate a starter modular YAML config or inspect any shapefile/GeoPackage/GeoTIFF
-docker compose run --rm geotools python /app/build_inventory.py init-config --output /inventory/inventory_config.yaml
-docker compose run --rm geotools python /app/build_inventory.py inspect /inventory/sources/my_polygons.shp
+.venv/bin/python build_inventory.py init-config --output ../inventory/inventory_config.yaml
+.venv/bin/python build_inventory.py inspect ../inventory/sources/my_polygons.shp
 
 # Build from either modular inventory_config.yaml or legacy MapBiomas config.yaml
-docker compose run --rm geotools python /app/build_inventory.py build --config /inventory/inventory_config.yaml
+.venv/bin/python build_inventory.py build --config ../inventory/inventory_config.yaml
+
+# MapBiomas deterministic connectors (Monitor da Mineração WFS/REST + MapBiomas Brasil REST/GCS)
+.venv/bin/python build_inventory.py mapbiomas list-layers
+.venv/bin/python build_inventory.py mapbiomas monitor-download --layer garimpo_alerts --uf PA --output ../inventory/sag_pa.geojson
+.venv/bin/python build_inventory.py mapbiomas monitor-stats --kind processes --metric summary --output-dir ../inventory/stats
+.venv/bin/python build_inventory.py mapbiomas brasil-download --kind layer --id processos-minerais --output ../inventory/processos.zip
+```
+
+## Acquisition Hub (`acquire_dataset.py`)
+
+```bash
+# List built-in STAC (CBERS INPE/AWS, Sentinel-2, Landsat 8/9, Sentinel-1, NAIP, DEM) & XYZ presets (Google, Bing, OSM, Esri, CARTO)
+.venv/bin/python acquire_dataset.py list-presets
+
+# Launch the standalone Acquisition Hub web UI (default http://127.0.0.1:8767/)
+.venv/bin/python acquire_dataset.py serve --workspace ../dataset --host 127.0.0.1 --port 8767
+
+# Generate a starter acquisition_config.yaml, run a pilot, then run full concurrent acquisition
+.venv/bin/python acquire_dataset.py init-config --output ../dataset/acquisition_config.yaml
+.venv/bin/python acquire_dataset.py run --config ../dataset/acquisition_config.yaml --pilot --workers 4
+.venv/bin/python acquire_dataset.py run --config ../dataset/acquisition_config.yaml --full --workers 8 --resume
 ```
 
 ## Web-Tile Datasets (`acquire_webtiles.py`)
 
 ```bash
 # List built-in Google, Bing, and OSM providers/styles
-python3 acquire_webtiles.py list-providers
+.venv/bin/python acquire_webtiles.py list-providers
 
 # Generate a configurable webtiles_config.yaml template
-python3 acquire_webtiles.py init-config --output ../dataset/webtiles_config.yaml
+.venv/bin/python acquire_webtiles.py init-config --output ../dataset/webtiles_config.yaml
 
-# Plan or run acquisition inside Docker (supports --providers, --zoom, --workers, --resume)
-docker compose run --rm geotools \
-  python /app/acquire_webtiles.py run --config /dataset/webtiles_config.yaml \
+# Plan or run acquisition locally (supports --providers, --zoom, --workers, --resume)
+.venv/bin/python acquire_webtiles.py run --config ../dataset/webtiles_config.yaml \
   --providers google bing osm --workers 4 --resume
 ```
 
 ## Centralized Review Hub (`review_dataset.py`)
 
 ```bash
-# 1. Build / refresh the unified multi-sensor review hub (hardlinks, inside Docker)
-docker compose run --rm geotools \
-  python /app/review_dataset.py build --config /dataset/review_config.yaml
+# 1. Build / refresh the unified multi-sensor review hub (hardlinks, zero duplication)
+.venv/bin/python review_dataset.py build --config ../dataset/review_config.yaml
 
-# 2. Launch the local host server (pure stdlib Python 3, launches host QGIS directly)
-python3 review_dataset.py serve --config ../dataset/review_config.yaml
+# 2. Launch the local host server (launches host QGIS natively with all user plugins)
+.venv/bin/python review_dataset.py serve --config ../dataset/review_config.yaml
 
 # 3. Apply human reviews and QGIS masks back into every source run
-docker compose run --rm geotools \
-  python /app/review_dataset.py apply --config /dataset/review_config.yaml
+.venv/bin/python review_dataset.py apply --config ../dataset/review_config.yaml
 ```
 
-## Running with Docker Compose
+## Local Environment & Tests
 
-From `geo-tools/` (mounts `../inventory:/inventory` and `../dataset:/dataset`):
+`geo-tools` uses a self-contained Python 3.12 virtual environment in `geo-tools/.venv` (ignored by Git). Running `python3 launch_hub.py` or `python3 main.py ...` automatically delegates to `.venv/bin/python`.
 
 ```bash
-# Build container image
-docker compose build
+# Run full automated test suite locally (no Docker required)
+.venv/bin/pytest -v tests/
 
-# Run full test suite
-docker compose run --rm geotools pytest -v tests/
-
-# P01 only: plan 26 AOI / 32 image pilot without downloading rasters
-docker compose run --rm geotools \
-  python /inventory/scripts/acquire_dataset.py plan-pilot
-
-# Run full P01–P08 pilot into /dataset/pilot/runs/<run_id>/
-# (default order: sentinel:train -> cbers:train -> sentinel:* -> cbers:*, workers=1, retry_wait=60s)
-docker compose run --rm geotools \
-  python /inventory/scripts/acquire_dataset.py run-pilot
-
-# Run with 10 simultaneous image acquisitions
-docker compose run --rm geotools \
-  python /inventory/scripts/acquire_dataset.py run-pilot --workers 10
-
-# Resume the latest interrupted run (or pass --run-id <run_id>), preserving completed images
-docker compose run --rm geotools \
-  python /inventory/scripts/acquire_dataset.py run-pilot --resume --workers 10
+# Run legacy P01–P08 pilot pipeline locally
+.venv/bin/python acquire_dataset.py plan-pilot
+.venv/bin/python acquire_dataset.py run-pilot --workers 10 --resume
 ```
+
+> **AI Assistant Docker Sidecar:** `docker-compose.yml` runs the isolated multi-provider AI Assistant (`assistant/`, supporting Gemini, OpenAI, Claude, DeepSeek, Perplexity, OpenRouter, Groq, and Custom OpenAI-compatible APIs with live login auditing and full cross-module geo-tools tool-calling):
+> ```bash
+> docker compose up -d --build assistant
+> ```
 
 ## License
 

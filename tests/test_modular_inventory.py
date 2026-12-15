@@ -429,9 +429,24 @@ def test_inventory_hub_http_endpoints_and_cli(tmp_path: Path) -> None:
     built = _post("/api/build", {"config": hub_cfg})
     assert built["ok"] is True
     assert Path(built["report"]["output_gpkg_path"]).is_file()
+    main_json = Path(built["report"]["output_dir"]) / "inventory_main.json"
+    assert main_json.is_file()
 
-    # Also verify CLI `build` runs the saved modular YAML cleanly
+    # Verify /api/inventory-main/load & /api/inventory-main/scan return full statistics + map points
+    loaded_main = _post("/api/inventory-main/load", {"path": str(main_json), "refresh": True})
+    assert loaded_main["ok"] is True
+    assert loaded_main["total_aois"] == 10
+    assert len(loaded_main["map_points"]) == 10
+    assert len(loaded_main["files"]["core"]) >= 3
+    assert len(loaded_main["layers"]) >= 1
+
+    scanned_main = _post("/api/inventory-main/scan", {"directory": built["report"]["output_dir"]})
+    assert scanned_main["ok"] is True
+    assert scanned_main["total_aois"] == 10
+
+    # Also verify CLI `build` and `index` run cleanly
     assert cli.main(["build", "--config", saved["saved_path"]]) == 0
+    assert cli.main(["index", "--dir", built["report"]["output_dir"]]) == 0
   finally:
     server.shutdown()
     server.server_close()

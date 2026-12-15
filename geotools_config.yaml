@@ -1,0 +1,22 @@
+# geo-tools local configuration
+# geo-tools runs natively on the host (full filesystem & native QGIS plugin access).
+# The optional AI Assistant will run isolated in Docker (see docker-compose.yml).
+project_name: AmazonMining-CrossSensor
+workspace_dir: ../dataset
+server:
+  host: 127.0.0.1
+  port: 8760
+paths:
+  inventory_config: null
+  inventory_main: ../inventory/inventory_main.json
+  acquisition_config: null
+  review_workspace: ../dataset/review_hub
+  review_config: ../dataset/review_config.yaml
+  aux_dir: ../inventory/sources/mapbiomas/monitor_v2
+qgis:
+  qgis_bin: null
+  qt_qpa_platform: auto
+assistant:
+  enabled: true
+  endpoint: http://127.0.0.1:8769
+  docker_service: assistant

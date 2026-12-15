@@ -293,3 +293,98 @@ def test_copy_pair_mining_mask_and_progress_counter(tmp_path: Path) -> None:
       hub, source_aoi_folder=cb_rel, target_aoi_folder=s2_rel, overwrite=True
   )
   assert res_force["ok"] is True and res_force["copied_polygons"] == 2
+
+
+def test_review_server_authoritative_state_single_upsert_and_stale_protection(
+    tmp_path: Path,
+) -> None:
+  import http.server
+  import threading
+  import urllib.request
+
+  from review.server import make_review_handler
+
+  hub = tmp_path / "review_hub"
+  hub.mkdir(parents=True)
+  (hub / "human_review.json").write_text(
+      json.dumps({
+          "run_id": "test_hub",
+          "review_meta": {"reviewer_id": "vime", "decision": "PENDING", "notes": ""},
+          "samples": [
+              {"sample_id": "S2_001", "decision": "accepted", "cloud_status": "clear"},
+              {"sample_id": "S2_002", "decision": "pending", "cloud_status": "undetermined"},
+              # Duplicate entry for S2_001 as pending must NOT override accepted on read!
+              {"sample_id": "S2_001", "decision": "pending", "cloud_status": "undetermined"},
+          ],
+      }),
+      encoding="utf-8",
+  )
+
+  cfg = ReviewConfig(workspace_dir=hub, workspace_id="test_hub")
+  server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_review_handler(cfg))
+  port = server.server_address[1]
+  thread = threading.Thread(target=server.serve_forever, daemon=True)
+  thread.start()
+  base = f"http://127.0.0.1:{port}"
+
+  def _post(path: str, payload: dict) -> dict:
+    req = urllib.request.Request(
+        f"{base}{path}",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req) as r:
+      return json.loads(r.read().decode("utf-8"))
+
+  try:
+    # 1. GET /api/review-state deduplicates and preserves accepted S2_001.
+    with urllib.request.urlopen(f"{base}/api/review-state") as r:
+      st = json.loads(r.read().decode("utf-8"))
+    assert st["ok"] is True
+    assert len(st["review"]["samples"]) == 2
+    by_sid = {s["sample_id"]: s for s in st["review"]["samples"]}
+    assert by_sid["S2_001"]["decision"] == "accepted"
+    assert by_sid["S2_002"]["decision"] == "pending"
+
+    # 2. Atomic single-sample upsert updates ONLY S2_002 without touching S2_001.
+    up = _post(
+        "/api/review-sample",
+        {"sample": {"sample_id": "S2_002", "decision": "accepted", "cloud_status": "clear"}},
+    )
+    assert up["ok"] is True
+    assert up["counts"] == {"total": 2, "accepted": 2, "rejected": 0, "pending": 0}
+
+    # 3. Stale browser full-save with S2_001='pending' (not in explicitly_modified) MUST NOT wipe disk!
+    stale = _post(
+        "/save-review",
+        {
+            "run_id": "test_hub",
+            "explicitly_modified": [],
+            "samples": [
+                {"sample_id": "S2_001", "decision": "pending"},
+                {"sample_id": "S2_002", "decision": "accepted"},
+            ],
+        },
+    )
+    assert stale["ok"] is True
+    assert stale["counts"]["accepted"] == 2
+
+    # 4. Explicit revert to pending (sample_id in explicitly_modified) IS respected.
+    explicit = _post(
+        "/save-review",
+        {
+            "run_id": "test_hub",
+            "explicitly_modified": ["S2_001"],
+            "samples": [
+                {"sample_id": "S2_001", "decision": "pending"},
+                {"sample_id": "S2_002", "decision": "accepted"},
+            ],
+        },
+    )
+    assert explicit["ok"] is True
+    assert explicit["counts"]["accepted"] == 1
+    assert explicit["counts"]["pending"] == 1
+  finally:
+    server.shutdown()
+    server.server_close()

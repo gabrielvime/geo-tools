@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -345,15 +346,176 @@ QTimer.singleShot(400, _finalize_view)
   return py_path, layer_names
 
 
+def _resolve_executable(candidate: str | None) -> str | None:
+  """Resolves an executable path from a file path or PATH lookup."""
+  if not candidate or not candidate.strip():
+    return None
+  raw = candidate.strip()
+  cand_path = Path(raw).expanduser()
+  if cand_path.is_file():
+    return str(cand_path)
+  return shutil.which(raw)
+
+
+def _find_qgis_in_dir(base_dir: str | Path | None) -> str | None:
+  """Searches standard executable subpaths inside a mounted QGIS directory."""
+  if not base_dir:
+    return None
+  root = Path(str(base_dir)).expanduser()
+  if not root.is_dir():
+    return None
+  for rel in ("bin/qgis", "qgis", "bin/qgis-bin"):
+    cand = root / rel
+    if cand.is_file():
+      return str(cand)
+  return None
+
+
 def find_qgis_executable(cfg: ReviewConfig) -> str | None:
-  """Locates the QGIS executable from config, `QGIS_BIN`, or PATH."""
-  if cfg.qgis.qgis_bin:
-    cand = shutil.which(cfg.qgis.qgis_bin) or (
-        cfg.qgis.qgis_bin if Path(cfg.qgis.qgis_bin).is_file() else None
-    )
-    if cand:
+  """Locates QGIS from config, `QGIS_BIN`, `QGIS_DIR`, `/opt/qgis`, or PATH."""
+  for candidate in (cfg.qgis.qgis_bin, os.environ.get("QGIS_BIN")):
+    resolved = _resolve_executable(candidate)
+    if resolved:
+      return resolved
+  for base_dir in (os.environ.get("QGIS_DIR"), "/opt/qgis"):
+    resolved = _find_qgis_in_dir(base_dir)
+    if resolved:
+      return resolved
+  return shutil.which("qgis") or shutil.which("qgis-bin")
+
+
+def _infer_qgis_prefix(qgis_bin: str, env: dict[str, str]) -> Path | None:
+  """Infers a self-contained (e.g. Conda/bind-mounted) QGIS prefix directory."""
+  env_dir = env.get("QGIS_DIR", "").strip()
+  if env_dir:
+    cand = Path(env_dir).expanduser()
+    if cand.is_dir():
       return cand
-  return os.environ.get("QGIS_BIN") or shutil.which("qgis") or shutil.which("qgis-bin")
+  bin_path = Path(qgis_bin).expanduser()
+  if bin_path.parent.name == "bin":
+    prefix = bin_path.parent.parent
+    if prefix not in (Path("/"), Path("/usr"), Path("/usr/local")) and (
+        (prefix / "conda-meta").is_dir() or (prefix / "share" / "qgis").is_dir()
+    ):
+      return prefix
+  return None
+
+
+def build_qgis_subprocess_env(
+    qgis_bin: str,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+  """Builds an isolated environment for launching QGIS without Python venv leakage.
+
+  Strips active geo-tools virtualenv / Conda variables so the host QGIS runtime
+  (and its bundled PyQGIS + user plugins under `$HOME`) never collides with
+  geo-tools' local Python environment. When invoking a self-contained prefix
+  binary directly (rather than a host wrapper like `/usr/local/bin/qgis`), also
+  wires Conda/Qt/GDAL/PROJ paths cleanly.
+  """
+  env = dict(os.environ if base_env is None else base_env)
+
+  venv_dir = env.get("VIRTUAL_ENV", "").strip()
+  old_conda = env.get("CONDA_PREFIX", "").strip()
+  for key in (
+      "PYTHONHOME",
+      "PYTHONPATH",
+      "VIRTUAL_ENV",
+      "CONDA_PREFIX",
+      "CONDA_DEFAULT_ENV",
+      "CONDA_SHLVL",
+      "CONDA_PROMPT_MODIFIER",
+      "PROJ_LIB",
+      "PROJ_DATA",
+      "GDAL_DATA",
+  ):
+    env.pop(key, None)
+
+  strip_bins = {"/opt/venv/bin"}
+  if venv_dir:
+    strip_bins.add(str(Path(venv_dir) / "bin"))
+  if old_conda:
+    strip_bins.add(str(Path(old_conda) / "bin"))
+  # Also strip current Python interpreter's bin dir when running inside a local .venv.
+  cur_py_bin = Path(sys.executable).resolve().parent
+  if cur_py_bin not in (Path("/usr/bin"), Path("/usr/local/bin"), Path("/bin")):
+    strip_bins.add(str(cur_py_bin))
+
+  path_entries = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+  filtered_path = [p for p in path_entries if p not in strip_bins]
+
+  prefix = _infer_qgis_prefix(qgis_bin, env)
+  if prefix is not None:
+    bin_dir = prefix / "bin"
+    if bin_dir.is_dir():
+      filtered_path = [str(bin_dir), *[p for p in filtered_path if p != str(bin_dir)]]
+    env["CONDA_PREFIX"] = str(prefix)
+    env["QGIS_PREFIX_PATH"] = str(prefix)
+
+    proj_dir = prefix / "share" / "proj"
+    if proj_dir.is_dir():
+      env["PROJ_LIB"] = str(proj_dir)
+      env["PROJ_DATA"] = str(proj_dir)
+
+    gdal_dir = prefix / "share" / "gdal"
+    if gdal_dir.is_dir():
+      env["GDAL_DATA"] = str(gdal_dir)
+
+    qt_plugin_dirs = [
+        d for d in (
+            prefix / "lib" / "qt6" / "plugins",
+            prefix / "plugins",
+            prefix / "lib" / "qt5" / "plugins",
+        )
+        if d.is_dir()
+    ]
+    if qt_plugin_dirs:
+      env["QT_PLUGIN_PATH"] = os.pathsep.join(str(d) for d in qt_plugin_dirs)
+
+    lib_dir = prefix / "lib"
+    if lib_dir.is_dir():
+      existing_ld = [p for p in env.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p]
+      env["LD_LIBRARY_PATH"] = os.pathsep.join(
+          [str(lib_dir), *[p for p in existing_ld if p != str(lib_dir)]]
+      )
+
+  env["PATH"] = os.pathsep.join(filtered_path)
+
+  forced_qpa = env.get("GEOTOOLS_QT_QPA_PLATFORM", "").strip()
+  if forced_qpa and forced_qpa.lower() != "auto":
+    env["QT_QPA_PLATFORM"] = forced_qpa
+  elif prefix is not None and not env.get("QT_QPA_PLATFORM"):
+    has_wayland_plugin = False
+    for plugin_root in (
+        prefix / "lib" / "qt6" / "plugins",
+        prefix / "plugins",
+        prefix / "lib" / "qt5" / "plugins",
+    ):
+      if any(
+          (plugin_root / "platforms" / fname).is_file()
+          for fname in ("libqwayland.so", "libqwayland-generic.so")
+      ):
+        has_wayland_plugin = True
+        break
+    if env.get("WAYLAND_DISPLAY") and has_wayland_plugin:
+      env["QT_QPA_PLATFORM"] = "wayland;xcb" if env.get("DISPLAY") else "wayland"
+    elif env.get("DISPLAY"):
+      env["QT_QPA_PLATFORM"] = "xcb"
+
+  # Ensure a writable HOME if running in a minimal environment where HOME is unset or '/'.
+  home_val = env.get("HOME", "").strip()
+  if not home_val or home_val == "/" or not os.access(home_val, os.W_OK):
+    fallback_home = Path("/tmp/geotools_qgis_home")
+    try:
+      fallback_home.mkdir(parents=True, exist_ok=True)
+    except OSError:
+      pass
+    env["HOME"] = str(fallback_home)
+    env.setdefault("XDG_CONFIG_HOME", str(fallback_home / ".config"))
+    env.setdefault("XDG_CACHE_HOME", str(fallback_home / ".cache"))
+    env.setdefault("XDG_DATA_HOME", str(fallback_home / ".local" / "share"))
+
+  return env
 
 
 def launch_aoi_in_qgis(
@@ -372,7 +534,10 @@ def launch_aoi_in_qgis(
     return {
         "ok": False,
         "status": 500,
-        "error": "QGIS executable not found in PATH (configure qgis.qgis_bin or QGIS_BIN).",
+        "error": (
+            "QGIS executable not found in PATH. Configure qgis.qgis_bin in "
+            "geotools_config.yaml or set QGIS_BIN."
+        ),
     }
   launcher_py, layer_names = write_qgis_launcher_script(
       workspace_dir=cfg.workspace_dir,
@@ -386,7 +551,14 @@ def launch_aoi_in_qgis(
         start_new_session=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        env=build_qgis_subprocess_env(qgis_bin),
     )
   except Exception as exc:  # pylint: disable=broad-except
     return {"ok": False, "status": 500, "error": f"Failed to launch QGIS: {exc}"}
-  return {"ok": True, "status": 200, "files": layer_names, "launcher": str(launcher_py)}
+  return {
+      "ok": True,
+      "status": 200,
+      "files": layer_names,
+      "launcher": str(launcher_py),
+      "qgis_bin": qgis_bin,
+  }

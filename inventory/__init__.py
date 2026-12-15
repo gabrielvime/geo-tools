@@ -27,6 +27,17 @@ from inventory.config import (
 from inventory.grid import VirtualQuadtreeGrid
 from inventory.hub_server import make_inventory_hub_handler, serve_inventory_hub
 from inventory.inspect import inspect_source_file, list_directory_sources
+from inventory.mapbiomas import (
+    BRASIL_STATS_ENDPOINTS,
+    MONITOR_ALERT_STATS_METRICS,
+    MONITOR_PROCESS_STATS_METRICS,
+    MONITOR_WFS_LAYERS,
+    DownloadArtifact,
+    MapBiomasBrasilClient,
+    MonitorMineracaoClient,
+    build_cql_filter,
+    save_stats_export,
+)
 from inventory.schema import (
     AUTOFILL_GENERATORS,
     PROJECTION_PRESETS,
@@ -86,18 +97,25 @@ __all__ = [
     "AOI_OUTPUT_COLUMNS",
     "AUTOFILL_GENERATORS",
     "AutofillRuleConfig",
+    "BRASIL_STATS_ENDPOINTS",
     "DEFAULT_AOI_LAYER",
     "DEFAULT_NEGATIVE_AOI_LAYER",
     "DEFAULT_PROCESSES_LAYER",
+    "DownloadArtifact",
     "EXCLUSION_REASON_FLUVIAL_ONLY",
     "FeatureFilterConfig",
     "InventoryBuildReport",
     "InventoryConfig",
     "InventoryValidationError",
     "InventoryValidationReport",
+    "MONITOR_ALERT_STATS_METRICS",
+    "MONITOR_PROCESS_STATS_METRICS",
+    "MONITOR_WFS_LAYERS",
+    "MapBiomasBrasilClient",
     "MetadataConfig",
     "ModularInventoryConfig",
     "ModularInventoryReport",
+    "MonitorMineracaoClient",
     "NEGATIVE_AOI_OUTPUT_COLUMNS",
     "NegativeAoiSummary",
     "OrganizationConfig",

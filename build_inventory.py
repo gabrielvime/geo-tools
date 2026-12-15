@@ -24,6 +24,16 @@ from inventory.builder import build_modular_inventory
 from inventory.config import load_inventory_config
 from inventory.hub_server import serve_inventory_hub
 from inventory.inspect import inspect_source_file
+from inventory.manifest import scan_and_build_inventory_main
+from inventory.mapbiomas import (
+    BRASIL_STATS_ENDPOINTS,
+    MONITOR_ALERT_STATS_METRICS,
+    MONITOR_PROCESS_STATS_METRICS,
+    MapBiomasBrasilClient,
+    MonitorMineracaoClient,
+    build_cql_filter,
+    save_stats_export,
+)
 from inventory.pipeline import build_inventory
 from inventory.schema import (
     create_default_modular_config,
@@ -32,7 +42,7 @@ from inventory.schema import (
     save_modular_config,
 )
 
-SUBCOMMANDS = ("init-config", "inspect", "build", "serve")
+SUBCOMMANDS = ("init-config", "inspect", "index", "build", "serve", "mapbiomas")
 
 
 def _add_build_arguments(parser: argparse.ArgumentParser) -> None:
@@ -97,6 +107,29 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
   p_inspect.add_argument("--encoding", type=str, default=None, help="Optional text encoding.")
   p_inspect.add_argument("--sample-limit", type=int, default=5, help="Sample rows to show.")
 
+  p_idx = sub.add_parser(
+      "index",
+      help="Scan an existing or modular inventory directory and write inventory_main.json.",
+  )
+  p_idx.add_argument(
+      "--dir",
+      type=Path,
+      required=True,
+      help="Inventory root directory to index (non-destructive).",
+  )
+  p_idx.add_argument(
+      "--dataset-dir",
+      type=Path,
+      default=None,
+      help="Optional sibling dataset directory containing runs/ and review_hub/.",
+  )
+  p_idx.add_argument(
+      "--output",
+      type=Path,
+      default=None,
+      help="Optional explicit path for inventory_main.json (default: <dir>/inventory_main.json).",
+  )
+
   p_build = sub.add_parser(
       "build",
       help="Build and export a geographic inventory from YAML configuration.",
@@ -121,6 +154,49 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
   )
   p_serve.add_argument("--host", type=str, default="127.0.0.1", help="Bind host.")
   p_serve.add_argument("--port", type=int, default=8766, help="HTTP port (default: 8766).")
+
+  p_mb = sub.add_parser(
+      "mapbiomas",
+      help="Fetch shapefiles, GeoJSON, GEE asset catalogs, and statistics from MapBiomas.",
+  )
+  mb_sub = p_mb.add_subparsers(dest="mb_command", required=True)
+  mb_sub.add_parser("list-layers", help="List built-in Monitor da Mineração WFS layers & metrics.")
+
+  p_mdl = mb_sub.add_parser("monitor-download", help="Download a Monitor da Mineração WFS layer.")
+  p_mdl.add_argument("--layer", type=str, default="mining_processes")
+  p_mdl.add_argument("--output", type=Path, required=True)
+  p_mdl.add_argument("--format", choices=["geojson", "shapefile"], default="geojson")
+  p_mdl.add_argument("--uf", type=str, default=None)
+  p_mdl.add_argument("--biome", type=str, default=None)
+  p_mdl.add_argument("--substance", type=str, default=None)
+  p_mdl.add_argument("--phase", type=str, default=None)
+  p_mdl.add_argument("--min-year", type=int, default=None)
+  p_mdl.add_argument("--max-year", type=int, default=None)
+  p_mdl.add_argument("--cql", type=str, default=None)
+  p_mdl.add_argument("--max-features", type=int, default=None)
+
+  p_mst = mb_sub.add_parser("monitor-stats", help="Fetch Monitor da Mineração REST v2 statistics.")
+  p_mst.add_argument("--kind", choices=["processes", "alerts"], default="processes")
+  p_mst.add_argument("--metric", type=str, default="summary")
+  p_mst.add_argument("--output-dir", type=Path, default=None)
+
+  p_bcat = mb_sub.add_parser("brasil-catalog", help="List MapBiomas Brasil themes/subthemes/territories.")
+  p_bcat.add_argument(
+      "--section",
+      choices=["themes", "subthemes", "territory_categories", "layer_types"],
+      default="subthemes",
+  )
+  p_bcat.add_argument("--theme-key", type=str, default=None)
+
+  p_bdl = mb_sub.add_parser("brasil-download", help="Download a MapBiomas Brasil territory/layer Shapefile.")
+  p_bdl.add_argument("--kind", choices=["territory", "layer"], required=True)
+  p_bdl.add_argument("--id", type=str, required=True, help="Territory categoryId or overlay typeKey.")
+  p_bdl.add_argument("--output", type=Path, required=True)
+
+  p_bst = mb_sub.add_parser("brasil-stats", help="Fetch MapBiomas Brasil statistics JSON/CSV.")
+  p_bst.add_argument("--metric", choices=sorted(BRASIL_STATS_ENDPOINTS.keys()), default="area")
+  p_bst.add_argument("--params", type=str, default="{}", help="JSON query parameters.")
+  p_bst.add_argument("--output-dir", type=Path, default=None)
 
   return parser.parse_args(raw_argv)
 
@@ -175,6 +251,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"[inventory init-config] Created {saved}")
     return 0
 
+  if args.command == "index":
+    doc = scan_and_build_inventory_main(
+        args.dir,
+        dataset_dir=args.dataset_dir,
+        output_path=args.output,
+        save=True,
+    )
+    print(f"[inventory index] Saved {doc['main_path']}")
+    print(json.dumps(doc["summary"], indent=2, ensure_ascii=False))
+    return 0
+
   if args.command == "inspect":
     info = inspect_source_file(
         args.path,
@@ -197,7 +284,102 @@ def main(argv: Sequence[str] | None = None) -> int:
   if args.command == "build":
     return _run_build(args)
 
+  if args.command == "mapbiomas":
+    return _run_mapbiomas(args)
+
   raise ValueError(f"Unknown command: {args.command}")
+
+
+def _run_mapbiomas(args: argparse.Namespace) -> int:
+  """Executes `build_inventory.py mapbiomas ...` connector subcommands."""
+  cmd = args.mb_command
+  if cmd == "list-layers":
+    print(f"{'KEY':28s} {'WFS_LAYER':28s} {'ROLE':10s} DESCRIPTION")
+    for layer in MonitorMineracaoClient.list_layers():
+      print(
+          f"{layer['key']:28s} {layer['layer']:28s} "
+          f"{layer['default_role']:10s} {layer['description']}"
+      )
+    print("\nMonitor process metrics:", ", ".join(MONITOR_PROCESS_STATS_METRICS))
+    print("Monitor alert metrics:  ", ", ".join(MONITOR_ALERT_STATS_METRICS))
+    print("Brasil stats metrics:   ", ", ".join(sorted(BRASIL_STATS_ENDPOINTS)))
+    return 0
+
+  if cmd == "monitor-download":
+    is_alerts = args.layer == "garimpo_alerts"
+    cql = build_cql_filter(
+        equals={"uf_nome" if is_alerts else "uf": args.uf} if args.uf else None,
+        contains={
+            k: v
+            for k, v in (
+                ("bioma_nome" if is_alerts else "biomas", args.biome),
+                ("substancias" if is_alerts else "substancia", args.substance),
+                ("fases" if is_alerts else "fase", args.phase),
+            )
+            if v
+        },
+        min_values={"year" if is_alerts else "ano": args.min_year} if args.min_year is not None else None,
+        max_values={"year" if is_alerts else "ano": args.max_year} if args.max_year is not None else None,
+        raw_cql=args.cql,
+    )
+    art = MonitorMineracaoClient().download_wfs_layer(
+        args.layer,
+        args.output,
+        output_format=args.format,
+        cql_filter=cql,
+        max_features=args.max_features,
+    )
+    print(json.dumps(art.to_dict(), indent=2, ensure_ascii=False))
+    return 0
+
+  if cmd == "monitor-stats":
+    client = MonitorMineracaoClient()
+    data = (
+        client.fetch_alerts_stats(args.metric)
+        if args.kind == "alerts"
+        else client.fetch_processes_stats(args.metric)
+    )
+    if args.output_dir is not None:
+      saved = save_stats_export(data, args.output_dir, f"monitor_{args.kind}_{args.metric}")
+      print(json.dumps({"saved": saved, "stats": data}, indent=2, ensure_ascii=False))
+    else:
+      print(json.dumps(data, indent=2, ensure_ascii=False))
+    return 0
+
+  if cmd == "brasil-catalog":
+    client = MapBiomasBrasilClient()
+    if args.section == "themes":
+      items = client.list_themes()
+    elif args.section == "subthemes":
+      items = client.list_subthemes(theme_key=args.theme_key)
+    elif args.section == "territory_categories":
+      items = client.list_territory_categories()
+    else:
+      items = client.list_overlay_layer_types()
+    print(json.dumps(items, indent=2, ensure_ascii=False))
+    return 0
+
+  if cmd == "brasil-download":
+    client = MapBiomasBrasilClient()
+    art = (
+        client.download_territory_category_shapefile(args.id, args.output)
+        if args.kind == "territory"
+        else client.download_overlay_layer_shapefile(args.id, args.output)
+    )
+    print(json.dumps(art.to_dict(), indent=2, ensure_ascii=False))
+    return 0
+
+  if cmd == "brasil-stats":
+    params = json.loads(args.params)
+    data = MapBiomasBrasilClient().fetch_statistics(metric=args.metric, params=params)
+    if args.output_dir is not None:
+      saved = save_stats_export(data, args.output_dir, f"brasil_{args.metric}")
+      print(json.dumps({"saved": saved, "stats": data}, indent=2, ensure_ascii=False))
+    else:
+      print(json.dumps(data, indent=2, ensure_ascii=False))
+    return 0
+
+  raise ValueError(f"Unknown mapbiomas command: {cmd}")
 
 
 if __name__ == "__main__":

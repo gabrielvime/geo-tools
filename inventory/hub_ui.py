@@ -284,6 +284,74 @@ def render_inventory_hub_html() -> str:
   .bar-track { flex: 1; height: 10px; background: var(--input-bg); border-radius: 999px; overflow: hidden; }
   .bar-fill { height: 100%; background: var(--accent); border-radius: 999px; }
   code { background: var(--input-bg); padding: 2px 5px; border-radius: 4px; font-size: 11px; }
+  .mb-picker {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--input-bg);
+    padding: 6px;
+  }
+  .mb-picker-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-bottom: 5px;
+  }
+  .mb-sel-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    background: rgba(59, 130, 246, 0.18);
+    border: 1px solid var(--accent);
+    color: var(--text);
+  }
+  .mb-sel-chip button {
+    all: unset;
+    cursor: pointer;
+    font-weight: 700;
+    color: var(--text-muted);
+    padding: 0 2px;
+  }
+  .mb-sel-chip button:hover { color: var(--danger); }
+  .mb-picker-search {
+    width: 100%;
+    padding: 5px 8px;
+    font-size: 12px;
+    margin-bottom: 5px;
+  }
+  .mb-picker-list {
+    max-height: 132px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .mb-picker-opt {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 6px;
+    border-radius: 5px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .mb-picker-opt:hover { background: var(--surface-2); }
+  .mb-picker-opt input { width: auto; margin: 0; }
+  .mb-filter-box {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    margin-bottom: 10px;
+    background: var(--surface-2);
+  }
+  .mb-filter-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 8px;
+    margin-bottom: 8px;
+  }
 </style>
 </head>
 <body>
@@ -304,6 +372,7 @@ def render_inventory_hub_html() -> str:
 
 <div class="tabs">
   <button class="tab active" data-tab="sources" onclick="switchTab('sources')">1. Sources &amp; Metadata</button>
+  <button class="tab" data-tab="mapbiomas" onclick="switchTab('mapbiomas')">MapBiomas Connectors</button>
   <button class="tab" data-tab="projection" onclick="switchTab('projection')">2. Projection &amp; Grid</button>
   <button class="tab" data-tab="metadata" onclick="switchTab('metadata')">3. Metadata &amp; Autofill</button>
   <button class="tab" data-tab="organization" onclick="switchTab('organization')">4. Splits &amp; Satellites</button>
@@ -422,6 +491,225 @@ def render_inventory_hub_html() -> str:
       <div class="table-wrap" style="max-height:220px;">
         <table id="inspectorSampleTable"></table>
       </div>
+    </div>
+  </section>
+
+  <!-- TAB: MAPBIOMAS CONNECTORS -->
+  <section id="tab-mapbiomas" class="panel">
+    <div class="grid-2">
+      <div class="card">
+        <h2>
+          <span>Monitor da Mineração — Official Filters &amp; WFS Download</span>
+          <button class="sm" onclick="resetMonitorFilters()">Clear Filters</button>
+        </h2>
+        <p class="muted" style="margin-top:0;">
+          Uses the exact official Monitor da Mineração filters (<code>viewparams</code> + <code>CQL_FILTER</code> + REST v2) for mining processes, SAG alerts, airstrips, and boundaries.
+        </p>
+
+        <div class="row">
+          <div class="field" style="flex:2;">
+            <label>WFS Layer</label>
+            <select id="mbMonLayer" onchange="onMonitorLayerChanged()"></select>
+          </div>
+          <div class="field">
+            <label>Format</label>
+            <select id="mbMonFmt">
+              <option value="geojson">GeoJSON (.geojson)</option>
+              <option value="shapefile">Shapefile (.zip)</option>
+            </select>
+          </div>
+          <div class="field" style="max-width:110px;">
+            <label>Max Features</label>
+            <input id="mbMonMax" type="number" value="500" min="1" />
+          </div>
+        </div>
+
+        <div id="mbProcessFiltersPanel" class="mb-filter-box">
+          <div class="row">
+            <div class="field" style="flex:1;">
+              <label>Mining Signal (Processos Minerários por Sinal de Mineração)</label>
+              <select id="mbMonHasMining" onchange="updateMonitorFilterSummary()">
+                <option value="">All (Todos)</option>
+                <option value="Com Sinais de Mineração">Com Sinais de Mineração</option>
+                <option value="Sem Sinais de Mineração">Sem Sinais de Mineração</option>
+              </select>
+            </div>
+            <div class="field" style="flex:1;">
+              <label>Territorial Cut (Recorte Territorial)</label>
+              <select id="mbMonTerrCut" onchange="onTerritorialCutChanged()"></select>
+            </div>
+          </div>
+
+          <div class="field" style="margin-bottom:10px;">
+            <label style="display:flex; justify-content:space-between; align-items:center;">
+              <span id="mbMonTerrLabel">Territory Selection</span>
+              <span id="mbMonTerrStatus" class="muted"></span>
+            </label>
+            <div class="mb-picker">
+              <div id="mbMonTerrChips" class="mb-picker-chips"></div>
+              <input id="mbMonTerrSearch" class="mb-picker-search" placeholder="Search territories..." oninput="renderTerritorialList()" />
+              <div id="mbMonTerrList" class="mb-picker-list"></div>
+            </div>
+          </div>
+
+          <div class="grid-2" style="gap:10px; margin-bottom:10px;">
+            <div class="field">
+              <label style="display:flex; justify-content:space-between;">
+                <span>Mining Phases (Fases dos Processos Minerários)</span>
+                <span id="mbMonPhaseStatus" class="muted"></span>
+              </label>
+              <div class="mb-picker">
+                <div id="mbMonPhaseChips" class="mb-picker-chips"></div>
+                <input id="mbMonPhaseSearch" class="mb-picker-search" placeholder="Search phases..." oninput="renderPhaseList()" />
+                <div id="mbMonPhaseList" class="mb-picker-list"></div>
+              </div>
+            </div>
+
+            <div class="field">
+              <label style="display:flex; justify-content:space-between;">
+                <span>Substance (Substância)</span>
+                <span id="mbMonSubStatus" class="muted"></span>
+              </label>
+              <div class="mb-picker">
+                <div id="mbMonSubChips" class="mb-picker-chips"></div>
+                <input id="mbMonSubSearch" class="mb-picker-search" placeholder="Search substances (e.g. Ouro, Zinco)..." oninput="renderSubstanceList()" />
+                <div id="mbMonSubList" class="mb-picker-list"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="field" style="margin-bottom:10px;">
+            <label>Procedural Inconsistency Signs (Sinais de Inconsistência Processual)</label>
+            <div id="mbMonIllegalityChips" class="chip-group"></div>
+          </div>
+
+          <div class="mb-filter-grid">
+            <div class="field">
+              <label>Temporal Inconsistency</label>
+              <select id="mbMonTemporal" onchange="updateMonitorFilterSummary()">
+                <option value="">Any</option>
+                <option value="Sim">Sim</option>
+                <option value="Não">Não</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Mining Overflow (Transbordo)</label>
+              <select id="mbMonOverflow" onchange="updateMonitorFilterSummary()">
+                <option value="">Any</option>
+                <option value="Sim">Sim</option>
+                <option value="Não">Não</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>CFEM Collection</label>
+              <select id="mbMonCfem" onchange="updateMonitorFilterSummary()">
+                <option value="">Any</option>
+                <option value="Sim">Sim</option>
+                <option value="Não">Não</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>MEND (Expected Undetected)</label>
+              <select id="mbMonMend" onchange="updateMonitorFilterSummary()">
+                <option value="">Any</option>
+                <option value="Sim">Sim</option>
+                <option value="Não">Não</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Usage Permit (Guia de Utilização)</label>
+              <select id="mbMonGuia" onchange="updateMonitorFilterSummary()">
+                <option value="">Any</option>
+                <option value="Sim">Sim</option>
+                <option value="Não">Não</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="row" style="margin-bottom:0;">
+            <div class="field" style="max-width:120px;">
+              <label>Process Year (From)</label>
+              <input id="mbMonMinYear" type="number" min="1934" max="2030" placeholder="1934" oninput="updateMonitorFilterSummary()" />
+            </div>
+            <div class="field" style="max-width:120px;">
+              <label>Process Year (To)</label>
+              <input id="mbMonMaxYear" type="number" min="1934" max="2030" placeholder="2026" oninput="updateMonitorFilterSummary()" />
+            </div>
+            <div class="field" style="flex:2;">
+              <label>Holder Name or Process Number (Titular ou N° Processo)</label>
+              <input id="mbMonSearch" type="text" placeholder="e.g. VALE S.A. or 850001/2023" oninput="updateMonitorFilterSummary()" />
+            </div>
+          </div>
+        </div>
+
+        <details style="margin-bottom:10px;">
+          <summary class="muted" style="cursor:pointer; font-size:12px;">Advanced: Optional Raw CQL_FILTER</summary>
+          <div class="field" style="margin-top:6px;">
+            <input id="mbMonCql" placeholder="e.g. area_ha >= 10" />
+          </div>
+        </details>
+
+        <div id="mbMonFilterSummary" class="muted" style="font-size:11px; margin-bottom:8px;">Active filters: none (all records)</div>
+
+        <div class="row">
+          <button class="primary" onclick="downloadMonitorLayer(true)">Download &amp; Add to Inventory</button>
+          <button onclick="downloadMonitorLayer(false)">Download Only</button>
+        </div>
+        <div id="mbMonResult" class="muted"></div>
+
+        <h3>Monitor da Mineração — Live REST v2 Statistics</h3>
+        <div class="row">
+          <select id="mbMonStatKind" onchange="renderMonitorMetrics()">
+            <option value="processes">Mining Processes</option>
+            <option value="alerts">Garimpo Alerts (SAG)</option>
+          </select>
+          <select id="mbMonStatMetric" style="flex:1;"></select>
+          <button class="sm primary" onclick="fetchMonitorStats()">Fetch Stats (JSON + CSV)</button>
+        </div>
+        <label class="check-row" style="font-size:12px;">
+          <input id="mbMonStatsApplyFilters" type="checkbox" checked />
+          Apply active process filters above to live REST v2 statistics
+        </label>
+      </div>
+
+      <div class="card">
+        <h2>MapBiomas Brasil — Public API &amp; GCS Downloads</h2>
+        <p class="muted" style="margin-top:0;">
+          Queries <code>prd.plataforma.mapbiomas.org/api/v1/brazil</code> (<code>tenant-id: mapbiomas</code>) for public GEE asset IDs, territory/overlay Shapefiles from GCS, and live area statistics.
+        </p>
+        <div class="row">
+          <button class="sm" onclick="loadBrasilCatalog('themes')">Themes</button>
+          <button class="sm" onclick="loadBrasilCatalog('subthemes')">Subthemes + GEE Assets</button>
+          <button class="sm" onclick="loadBrasilCatalog('territory_categories')">Territory Categories</button>
+          <button class="sm" onclick="loadBrasilCatalog('layer_types')">Overlay Layer Types</button>
+        </div>
+
+        <h3>Download Territory or Overlay Shapefile (.zip via GCS)</h3>
+        <div class="row">
+          <select id="mbBrDlKind">
+            <option value="territory">Territory Category (by categoryId, e.g. 4 = Biomes)</option>
+            <option value="layer">Overlay Layer (by typeKey, e.g. processos-minerais)</option>
+          </select>
+          <input id="mbBrDlId" placeholder="ID or typeKey (e.g. 4 or processos-minerais)" style="flex:1;" />
+          <button class="sm primary" onclick="downloadBrasilVector(true)">Download &amp; Add</button>
+        </div>
+
+        <h3>Fetch Live Area / Transition / Ranking Statistics</h3>
+        <div class="row">
+          <select id="mbBrStatMetric"></select>
+          <input id="mbBrStatParams" style="flex:1;" placeholder='Query JSON, e.g. {"territoryId":1,"subthemeKey":"mining_mined-substance-96k86r"}' />
+          <button class="sm primary" onclick="fetchBrasilStats()">Fetch Stats</button>
+        </div>
+        <div id="mbBrResult" class="muted"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>
+        <span id="mbOutputTitle">Connector Response / Statistics Preview</span>
+        <span id="mbOutputSaved" class="muted"></span>
+      </h2>
+      <pre id="mbJsonOut" style="background:var(--input-bg); border:1px solid var(--border); border-radius:8px; padding:10px; max-height:320px; overflow:auto; font-size:11px;">Use the Monitor da Mineração or MapBiomas Brasil controls above to query live statistics, catalogs, or download shapefiles.</pre>
     </div>
   </section>
 
@@ -660,30 +948,53 @@ def render_inventory_hub_html() -> str:
     </div>
   </section>
 
-  <!-- TAB 5: PREVIEW, MAP & EXPORT -->
+  <!-- TAB 5: STATISTICS, METADATA & EXPORT -->
   <section id="tab-preview" class="panel">
     <div class="card">
       <h2>
-        <span>Export Formats &amp; Actions</span>
-        <div class="header-actions">
-          <button class="primary" onclick="runPreview()">Refresh Preview</button>
-          <button class="success" onclick="runBuild()">Build &amp; Export Inventory</button>
-        </div>
+        <span>Inventory Main Index (<code>inventory_main.json</code>)</span>
+        <span id="invMainBadge" class="muted">No index loaded</span>
       </h2>
       <div class="row">
-        <label class="check-row"><input type="checkbox" class="fmtChk" value="gpkg" onchange="syncFormats()" /> GeoPackage (.gpkg)</label>
-        <label class="check-row"><input type="checkbox" class="fmtChk" value="parquet" onchange="syncFormats()" /> Manifest Parquet (.parquet)</label>
-        <label class="check-row"><input type="checkbox" class="fmtChk" value="csv" onchange="syncFormats()" /> Manifest CSV (.csv)</label>
-        <label class="check-row"><input type="checkbox" class="fmtChk" value="geojson" onchange="syncFormats()" /> WGS 84 GeoJSON (.geojson)</label>
+        <select id="invMainSelect" style="max-width:280px;" onchange="onInventoryMainSelectChanged()"></select>
+        <input id="invMainPathInput" type="text" style="flex:1;" placeholder="Path to inventory_main.json or an inventory folder to scan..." />
+        <button class="sm" onclick="openFileBrowser('inventory_main')">Browse</button>
+        <button class="sm primary" onclick="loadInventoryMainFromInput(false)">Load Index</button>
+        <button class="sm" onclick="loadInventoryMainFromInput(true)">Refresh Stats</button>
+        <button class="sm success" onclick="scanDirectoryToMain()">Scan Folder → Index</button>
       </div>
+      <details style="margin-top:8px;">
+        <summary class="muted" style="cursor:pointer; font-size:12px;">Builder Draft Preview &amp; Export Options</summary>
+        <div class="row" style="margin-top:8px;">
+          <label class="check-row"><input type="checkbox" class="fmtChk" value="gpkg" onchange="syncFormats()" /> GeoPackage (.gpkg)</label>
+          <label class="check-row"><input type="checkbox" class="fmtChk" value="parquet" onchange="syncFormats()" /> Manifest Parquet (.parquet)</label>
+          <label class="check-row"><input type="checkbox" class="fmtChk" value="csv" onchange="syncFormats()" /> Manifest CSV (.csv)</label>
+          <label class="check-row"><input type="checkbox" class="fmtChk" value="geojson" onchange="syncFormats()" /> WGS 84 GeoJSON (.geojson)</label>
+          <button class="sm primary" style="margin-left:auto;" onclick="runPreview()">Preview Builder Draft</button>
+          <button class="sm success" onclick="runBuild()">Build &amp; Export Inventory</button>
+        </div>
+      </details>
       <div id="buildResultBox" style="display:none; margin-top:10px; padding:10px; border-radius:8px; background:var(--ok-bg); color:var(--ok-ink);"></div>
     </div>
 
     <div class="kpi-grid">
-      <div class="kpi"><div class="label">Unique AOIs</div><div class="val" id="kpiAois">—</div></div>
+      <div class="kpi"><div class="label" id="kpiAoisLabel">Unique / Selected AOIs</div><div class="val" id="kpiAois">—</div></div>
       <div class="kpi"><div class="label">Manifest Rows</div><div class="val" id="kpiRows">—</div></div>
       <div class="kpi"><div class="label">Spatial Groups</div><div class="val" id="kpiGroups">—</div></div>
       <div class="kpi"><div class="label">Paired AOIs</div><div class="val" id="kpiPairs">—</div></div>
+      <div class="kpi" id="kpiCandidatesCard" style="display:none;"><div class="label">Total Candidate AOIs</div><div class="val" id="kpiCandidates">—</div></div>
+      <div class="kpi" id="kpiReviewCard" style="display:none;"><div class="label">Reviewed / Accepted</div><div class="val" id="kpiReview">—</div></div>
+    </div>
+
+    <div class="card" id="reviewProgressCard" style="display:none;">
+      <h2>
+        <span>Linked Review &amp; Annotation Progress</span>
+        <span id="reviewProgressMeta" class="muted"></span>
+      </h2>
+      <div id="reviewProgressBars" style="margin-bottom:10px;"></div>
+      <div class="table-wrap" style="max-height:240px;">
+        <table id="reviewBreakdownTable"></table>
+      </div>
     </div>
 
     <div class="grid-2">
@@ -698,17 +1009,38 @@ def render_inventory_hub_html() -> str:
         </h2>
         <canvas id="mapCanvas" width="640" height="360"></canvas>
         <div id="mapLegend" class="chip-group" style="margin-top:8px;"></div>
-        <div id="mapHover" class="muted" style="margin-top:6px;">Run Preview to visualize AOIs on the map.</div>
+        <div id="mapHover" class="muted" style="margin-top:6px;">Load an inventory_main.json index or run Preview to visualize AOIs.</div>
       </div>
 
       <div class="card">
-        <h2>Distribution Breakdown</h2>
-        <div id="breakdownContainer" class="muted">Run Preview to compute split, class, and sensor counts.</div>
+        <h2>Distribution Breakdown &amp; Metadata</h2>
+        <div id="breakdownContainer" class="muted">Load an inventory_main.json index or run Preview to compute statistics.</div>
+      </div>
+    </div>
+
+    <div class="card" id="invFilesCard" style="display:none;">
+      <h2>
+        <span>Inventory File Directory &amp; GeoPackage Layers</span>
+        <span id="invFilesMeta" class="muted"></span>
+      </h2>
+      <div class="grid-2">
+        <div>
+          <h3>Registered Files &amp; Sources</h3>
+          <div class="table-wrap" style="max-height:260px;">
+            <table id="invFilesTable"></table>
+          </div>
+        </div>
+        <div>
+          <h3>GeoPackage Layers &amp; Schemas</h3>
+          <div class="table-wrap" style="max-height:260px;">
+            <table id="invLayersTable"></table>
+          </div>
+        </div>
       </div>
     </div>
 
     <div class="card">
-      <h2>Resulting Manifest Schema &amp; Sample Rows</h2>
+      <h2>Manifest Schema &amp; Sample Rows</h2>
       <div class="table-wrap" style="max-height:340px;">
         <table id="previewRowsTable"></table>
       </div>
@@ -758,6 +1090,7 @@ def render_inventory_hub_html() -> str:
 
 <script>
 let PRESETS = null;
+let MB_CATALOG = null;
 let CONFIG = null;
 let INSPECT_CACHE = {};
 let ACTIVE_SOURCE_IDX = null;
@@ -789,17 +1122,20 @@ function switchTab(name) {
   if (name === 'preview') drawMap();
 }
 
+const API_BASE = window.location.pathname.startsWith('/modules/inventory') ? '/modules/inventory' : '';
+const IS_EMBED = new URLSearchParams(window.location.search).get('embed') === '1';
+
 function closeModal(id) { document.getElementById(id).classList.remove('open'); }
 
 async function apiGet(url) {
-  const r = await fetch(url);
+  const r = await fetch(API_BASE + url);
   const data = await r.json();
   if (!r.ok || data.ok === false) throw new Error(data.error || ('HTTP ' + r.status));
   return data;
 }
 
 async function apiPost(url, body) {
-  const r = await fetch(url, {
+  const r = await fetch(API_BASE + url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
@@ -809,15 +1145,488 @@ async function apiPost(url, body) {
   return data;
 }
 
+function applyInventoryGroup(group) {
+  const tabBar = document.querySelector('.tabs');
+  if (group === 'mapbiomas') {
+    if (tabBar) tabBar.style.display = 'none';
+    switchTab('mapbiomas');
+  } else if (group === 'stats') {
+    if (tabBar) tabBar.style.display = 'none';
+    switchTab('preview');
+  } else {
+    if (tabBar) tabBar.style.display = 'flex';
+    document.querySelectorAll('.tab').forEach(b => {
+      const t = b.dataset.tab;
+      b.style.display = (t === 'mapbiomas' || t === 'preview') ? 'none' : '';
+    });
+    const cur = document.querySelector('.panel.active');
+    if (!cur || cur.id === 'tab-mapbiomas' || cur.id === 'tab-preview') {
+      switchTab('sources');
+    }
+  }
+}
+
+function setupEmbedMode() {
+  if (!IS_EMBED) return;
+  const hdr = document.querySelector('header');
+  if (hdr) hdr.style.display = 'none';
+  const tabBar = document.querySelector('.tabs');
+  if (tabBar && !document.getElementById('embedInvActions')) {
+    const box = document.createElement('div');
+    box.id = 'embedInvActions';
+    box.style.cssText = 'margin-left:auto; display:flex; gap:6px; align-items:center; padding-bottom:6px;';
+    box.innerHTML = `
+      <button class="sm" onclick="openConfigModal('load')">Load YAML</button>
+      <button class="sm" onclick="openConfigModal('save')">Save YAML</button>
+      <button class="sm primary" onclick="runPreview()">Preview</button>
+      <button class="sm success" onclick="runBuild()">Build Inventory</button>
+    `;
+    tabBar.appendChild(box);
+  }
+  const initialGroup = new URLSearchParams(window.location.search).get('group') || 'builder';
+  applyInventoryGroup(initialGroup);
+  window.addEventListener('message', ev => {
+    const msg = ev.data || {};
+    if (msg.type === 'geotools:theme' && msg.theme) {
+      document.documentElement.setAttribute('data-theme', msg.theme);
+      drawMap();
+    } else if (msg.type === 'geotools:inventoryGroup' && msg.group) {
+      applyInventoryGroup(msg.group);
+    } else if (msg.type === 'geotools:projectName' && msg.name && CONFIG) {
+      CONFIG.inventory.name = msg.name;
+      const el = document.getElementById('invName');
+      if (el) el.value = msg.name;
+    } else if (msg.type === 'geotools:refreshInventoryStats') {
+      const p = document.getElementById('invMainPathInput') && document.getElementById('invMainPathInput').value.trim();
+      if (p) loadInventoryMainPath(p, false, true);
+    }
+  });
+}
+
 async function init() {
+  setupEmbedMode();
   try {
     PRESETS = await apiGet('/api/presets');
+    MB_CATALOG = await apiGet('/api/mapbiomas/catalog');
     CONFIG = PRESETS.initial_config;
     populatePresetControls();
+    populateMapBiomasControls();
+    populateInventoryMainSelector(PRESETS.discovered_inventory_mains || [], PRESETS.default_inventory_main || '');
     renderAll();
+    if (PRESETS.default_inventory_main) {
+      await loadInventoryMainPath(PRESETS.default_inventory_main, false, true);
+    }
   } catch (err) {
     toast('Failed to initialize Inventory Hub: ' + err.message, true);
   }
+}
+
+const MB_PT_SMALL_WORDS = new Set(['a','de','da','do','das','dos','e','p/','para','em']);
+function formatPtTitle(str) {
+  return String(str || '').toLocaleLowerCase('pt-BR').split(' ').map((w, i) =>
+    (i > 0 && MB_PT_SMALL_WORDS.has(w)) ? w : (w.charAt(0).toLocaleUpperCase('pt-BR') + w.slice(1))
+  ).join(' ');
+}
+
+const MB_OPTIONS_CACHE = {};
+const MB_MONITOR_STATE = {
+  territorialCut: 'biomes',
+  territories: {
+    biomes: [],
+    states: [],
+    municipalities: [],
+    conservationUnits: [],
+    indigenousLands: [],
+  },
+  miningPhases: [],
+  substances: [],
+  illegalitySigns: [],
+};
+
+function populateMapBiomasControls() {
+  if (!MB_CATALOG) return;
+  const layerSel = document.getElementById('mbMonLayer');
+  layerSel.innerHTML = MB_CATALOG.monitor_layers.map(l =>
+    `<option value="${escapeHtml(l.key)}">${escapeHtml(l.display_name)} (${escapeHtml(l.layer)})</option>`
+  ).join('');
+  if (MB_CATALOG.monitor_layers.some(l => l.key === 'mining_processes_filtered')) {
+    layerSel.value = 'mining_processes_filtered';
+  }
+  document.getElementById('mbBrStatMetric').innerHTML = MB_CATALOG.brasil_stats_metrics.map(m =>
+    `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`
+  ).join('');
+
+  const fltMeta = MB_CATALOG.monitor_filters || {};
+  const cuts = fltMeta.territorial_cuts || [];
+  document.getElementById('mbMonTerrCut').innerHTML = cuts.map(c =>
+    `<option value="${escapeHtml(c.key)}">${escapeHtml(c.label)}</option>`
+  ).join('');
+  document.getElementById('mbMonTerrCut').value = MB_MONITOR_STATE.territorialCut;
+
+  // Seed offline fallbacks before live API options resolve.
+  if (fltMeta.default_biomes) {
+    MB_OPTIONS_CACHE.biomes = fltMeta.default_biomes;
+  }
+  if (fltMeta.default_mining_phases) {
+    MB_OPTIONS_CACHE.miningPhases = fltMeta.default_mining_phases.map(p => ({ id: p, name: formatPtTitle(p) }));
+  }
+
+  renderIllegalityChips();
+  renderMonitorMetrics();
+  onMonitorLayerChanged();
+  loadTerritorialOptions('biomes');
+  loadStaticMonitorOptions('miningPhases', 'mbMonPhaseStatus', renderPhaseList, true);
+  loadStaticMonitorOptions('substances', 'mbMonSubStatus', renderSubstanceList, true);
+  updateMonitorFilterSummary();
+}
+
+function onMonitorLayerChanged() {
+  const layer = document.getElementById('mbMonLayer').value;
+  const isProc = layer === 'mining_processes' || layer === 'mining_processes_filtered';
+  document.getElementById('mbProcessFiltersPanel').style.display = isProc ? 'block' : 'none';
+}
+
+async function fetchMonitorFilterOptions(field) {
+  if (MB_OPTIONS_CACHE[field] && MB_OPTIONS_CACHE[field]._live) {
+    return MB_OPTIONS_CACHE[field];
+  }
+  const res = await apiPost('/api/mapbiomas/monitor/filter-options', { field, kind: 'processes' });
+  const items = res.items || [];
+  items._live = true;
+  MB_OPTIONS_CACHE[field] = items;
+  return items;
+}
+
+async function loadTerritorialOptions(cutKey) {
+  const cuts = (MB_CATALOG && MB_CATALOG.monitor_filters && MB_CATALOG.monitor_filters.territorial_cuts) || [];
+  const meta = cuts.find(c => c.key === cutKey);
+  document.getElementById('mbMonTerrLabel').textContent = meta ? meta.label : cutKey;
+  const statusEl = document.getElementById('mbMonTerrStatus');
+  statusEl.textContent = 'Loading...';
+  renderTerritorialList();
+  try {
+    const items = await fetchMonitorFilterOptions(cutKey);
+    statusEl.textContent = `${items.length} available`;
+  } catch (err) {
+    const fallback = MB_OPTIONS_CACHE[cutKey] || [];
+    statusEl.textContent = fallback.length ? `${fallback.length} cached (offline)` : 'Unavailable offline';
+  }
+  renderTerritorialList();
+}
+
+async function loadStaticMonitorOptions(field, statusId, renderFn, titleCase) {
+  const statusEl = document.getElementById(statusId);
+  statusEl.textContent = 'Loading...';
+  renderFn();
+  try {
+    const raw = await fetchMonitorFilterOptions(field);
+    const formatted = titleCase
+      ? raw.map(it => ({ id: it.id, name: formatPtTitle(it.name) }))
+      : raw;
+    formatted._live = true;
+    MB_OPTIONS_CACHE[field] = formatted;
+    statusEl.textContent = `${formatted.length} available`;
+  } catch (err) {
+    const fallback = MB_OPTIONS_CACHE[field] || [];
+    statusEl.textContent = fallback.length ? `${fallback.length} cached` : 'Unavailable offline';
+  }
+  renderFn();
+}
+
+function onTerritorialCutChanged() {
+  MB_MONITOR_STATE.territorialCut = document.getElementById('mbMonTerrCut').value;
+  document.getElementById('mbMonTerrSearch').value = '';
+  loadTerritorialOptions(MB_MONITOR_STATE.territorialCut);
+  updateMonitorFilterSummary();
+}
+
+function _renderMultiPicker({ options, selectedList, chipsId, listId, searchId, onToggleFn, maxRender = 120 }) {
+  const selSet = new Set(selectedList.map(v => String(v)));
+  const byId = new Map(options.map(o => [String(o.id), o.name]));
+  const chipsEl = document.getElementById(chipsId);
+  chipsEl.innerHTML = selectedList.map(val => {
+    const label = byId.get(String(val)) || String(val);
+    return `<span class="mb-sel-chip">${escapeHtml(label)}<button type="button" onclick="${onToggleFn}('${escapeAttr(String(val))}')">×</button></span>`;
+  }).join('');
+
+  const q = (document.getElementById(searchId).value || '').trim().toLocaleLowerCase('pt-BR');
+  const filtered = q
+    ? options.filter(o => String(o.name).toLocaleLowerCase('pt-BR').includes(q))
+    : options;
+  const shown = filtered.slice(0, maxRender);
+  const listEl = document.getElementById(listId);
+  if (!shown.length) {
+    listEl.innerHTML = `<div class="muted" style="padding:4px 6px; font-size:11px;">${options.length ? 'No matches for search.' : 'No options loaded.'}</div>`;
+    return;
+  }
+  let html = shown.map(o => {
+    const checked = selSet.has(String(o.id)) ? 'checked' : '';
+    return `<label class="mb-picker-opt"><input type="checkbox" ${checked} onchange="${onToggleFn}('${escapeAttr(String(o.id))}')" /><span>${escapeHtml(o.name)}</span></label>`;
+  }).join('');
+  if (filtered.length > maxRender) {
+    html += `<div class="muted" style="padding:4px 6px; font-size:11px;">Showing ${maxRender} of ${filtered.length} — type above to narrow.</div>`;
+  }
+  listEl.innerHTML = html;
+}
+
+function renderTerritorialList() {
+  const cut = MB_MONITOR_STATE.territorialCut;
+  _renderMultiPicker({
+    options: MB_OPTIONS_CACHE[cut] || [],
+    selectedList: MB_MONITOR_STATE.territories[cut] || [],
+    chipsId: 'mbMonTerrChips',
+    listId: 'mbMonTerrList',
+    searchId: 'mbMonTerrSearch',
+    onToggleFn: 'toggleTerritorialItem',
+  });
+}
+
+function toggleTerritorialItem(idStr) {
+  const cut = MB_MONITOR_STATE.territorialCut;
+  const arr = MB_MONITOR_STATE.territories[cut];
+  const numId = /^[0-9]+$/.test(idStr) ? parseInt(idStr, 10) : idStr;
+  const idx = arr.findIndex(v => String(v) === String(numId));
+  if (idx >= 0) arr.splice(idx, 1);
+  else arr.push(numId);
+  renderTerritorialList();
+  updateMonitorFilterSummary();
+}
+
+function renderPhaseList() {
+  _renderMultiPicker({
+    options: MB_OPTIONS_CACHE.miningPhases || [],
+    selectedList: MB_MONITOR_STATE.miningPhases,
+    chipsId: 'mbMonPhaseChips',
+    listId: 'mbMonPhaseList',
+    searchId: 'mbMonPhaseSearch',
+    onToggleFn: 'togglePhaseItem',
+  });
+}
+
+function togglePhaseItem(val) {
+  const idx = MB_MONITOR_STATE.miningPhases.indexOf(val);
+  if (idx >= 0) MB_MONITOR_STATE.miningPhases.splice(idx, 1);
+  else MB_MONITOR_STATE.miningPhases.push(val);
+  renderPhaseList();
+  updateMonitorFilterSummary();
+}
+
+function renderSubstanceList() {
+  _renderMultiPicker({
+    options: MB_OPTIONS_CACHE.substances || [],
+    selectedList: MB_MONITOR_STATE.substances,
+    chipsId: 'mbMonSubChips',
+    listId: 'mbMonSubList',
+    searchId: 'mbMonSubSearch',
+    onToggleFn: 'toggleSubstanceItem',
+  });
+}
+
+function toggleSubstanceItem(val) {
+  const idx = MB_MONITOR_STATE.substances.indexOf(val);
+  if (idx >= 0) MB_MONITOR_STATE.substances.splice(idx, 1);
+  else MB_MONITOR_STATE.substances.push(val);
+  renderSubstanceList();
+  updateMonitorFilterSummary();
+}
+
+function renderIllegalityChips() {
+  const opts = (MB_CATALOG && MB_CATALOG.monitor_filters && MB_CATALOG.monitor_filters.illegality_sign_options) || [
+    'Processo Minerário Em Área Restrita',
+    'Sem Inconsistência Processual',
+    'Sinal de Mineração em Fase Inapropriada',
+  ];
+  const sel = new Set(MB_MONITOR_STATE.illegalitySigns);
+  document.getElementById('mbMonIllegalityChips').innerHTML = opts.map(opt =>
+    `<div class="chip ${sel.has(opt) ? 'active' : ''}" onclick="toggleIllegalitySign('${escapeAttr(opt)}')">${escapeHtml(opt)}</div>`
+  ).join('');
+}
+
+function toggleIllegalitySign(opt) {
+  const idx = MB_MONITOR_STATE.illegalitySigns.indexOf(opt);
+  if (idx >= 0) MB_MONITOR_STATE.illegalitySigns.splice(idx, 1);
+  else MB_MONITOR_STATE.illegalitySigns.push(opt);
+  renderIllegalityChips();
+  updateMonitorFilterSummary();
+}
+
+function collectMonitorProcessFilters() {
+  const cut = MB_MONITOR_STATE.territorialCut;
+  const flt = {};
+  const hasMining = document.getElementById('mbMonHasMining').value;
+  if (hasMining) flt.processosMinerariosHasMining = hasMining;
+
+  const terrIds = MB_MONITOR_STATE.territories[cut] || [];
+  if (terrIds.length) flt[cut] = [...terrIds];
+  if (MB_MONITOR_STATE.miningPhases.length) flt.miningPhases = [...MB_MONITOR_STATE.miningPhases];
+  if (MB_MONITOR_STATE.illegalitySigns.length) flt.illegalitySigns = [...MB_MONITOR_STATE.illegalitySigns];
+  if (MB_MONITOR_STATE.substances.length) flt.substances = [...MB_MONITOR_STATE.substances];
+
+  const boolMap = [
+    ['temporalInconsistency', 'mbMonTemporal'],
+    ['transbordamentoLavra', 'mbMonOverflow'],
+    ['cfem', 'mbMonCfem'],
+    ['mend', 'mbMonMend'],
+    ['guiaUtilizacao', 'mbMonGuia'],
+  ];
+  boolMap.forEach(([key, elId]) => {
+    const v = document.getElementById(elId).value;
+    if (v) flt[key] = v;
+  });
+
+  const minY = document.getElementById('mbMonMinYear').value.trim();
+  const maxY = document.getElementById('mbMonMaxYear').value.trim();
+  if (minY) flt.min_year = parseInt(minY, 10);
+  if (maxY) flt.max_year = parseInt(maxY, 10);
+
+  const search = document.getElementById('mbMonSearch').value.trim();
+  if (search) flt.search = search;
+  return flt;
+}
+
+function updateMonitorFilterSummary() {
+  const flt = collectMonitorProcessFilters();
+  const parts = [];
+  if (flt.processosMinerariosHasMining) parts.push(flt.processosMinerariosHasMining);
+  const cut = MB_MONITOR_STATE.territorialCut;
+  if (flt[cut] && flt[cut].length) parts.push(`${cut}: ${flt[cut].length} selected`);
+  if (flt.miningPhases) parts.push(`phases: ${flt.miningPhases.length}`);
+  if (flt.illegalitySigns) parts.push(`inconsistency: ${flt.illegalitySigns.length}`);
+  if (flt.temporalInconsistency) parts.push(`temporal: ${flt.temporalInconsistency}`);
+  if (flt.transbordamentoLavra) parts.push(`overflow: ${flt.transbordamentoLavra}`);
+  if (flt.cfem) parts.push(`CFEM: ${flt.cfem}`);
+  if (flt.substances) parts.push(`substances: ${flt.substances.length}`);
+  if (flt.mend) parts.push(`MEND: ${flt.mend}`);
+  if (flt.guiaUtilizacao) parts.push(`usage permit: ${flt.guiaUtilizacao}`);
+  if (flt.min_year || flt.max_year) parts.push(`year: ${flt.min_year || '...'}–${flt.max_year || '...'}`);
+  if (flt.search) parts.push(`search: "${flt.search}"`);
+  document.getElementById('mbMonFilterSummary').textContent = parts.length
+    ? 'Active filters: ' + parts.join(' • ')
+    : 'Active filters: none (all records)';
+}
+
+function resetMonitorFilters() {
+  Object.keys(MB_MONITOR_STATE.territories).forEach(k => { MB_MONITOR_STATE.territories[k] = []; });
+  MB_MONITOR_STATE.miningPhases = [];
+  MB_MONITOR_STATE.substances = [];
+  MB_MONITOR_STATE.illegalitySigns = [];
+  ['mbMonHasMining', 'mbMonTemporal', 'mbMonOverflow', 'mbMonCfem', 'mbMonMend', 'mbMonGuia'].forEach(id => {
+    document.getElementById(id).value = '';
+  });
+  ['mbMonMinYear', 'mbMonMaxYear', 'mbMonSearch', 'mbMonCql', 'mbMonTerrSearch', 'mbMonPhaseSearch', 'mbMonSubSearch'].forEach(id => {
+    document.getElementById(id).value = '';
+  });
+  renderTerritorialList();
+  renderPhaseList();
+  renderSubstanceList();
+  renderIllegalityChips();
+  updateMonitorFilterSummary();
+}
+
+function renderMonitorMetrics() {
+  if (!MB_CATALOG) return;
+  const kind = document.getElementById('mbMonStatKind').value;
+  const list = kind === 'alerts' ? MB_CATALOG.monitor_alert_metrics : MB_CATALOG.monitor_process_metrics;
+  document.getElementById('mbMonStatMetric').innerHTML = list.map(m =>
+    `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`
+  ).join('');
+}
+
+async function downloadMonitorLayer(addToInventory) {
+  toast('Downloading layer from Monitor da Mineração WFS...');
+  try {
+    const layer = document.getElementById('mbMonLayer').value;
+    const isProc = layer === 'mining_processes' || layer === 'mining_processes_filtered';
+    const body = {
+      layer,
+      output_format: document.getElementById('mbMonFmt').value,
+      max_features: document.getElementById('mbMonMax').value || null,
+      cql_filter: document.getElementById('mbMonCql').value.trim() || null,
+    };
+    if (isProc) {
+      body.process_filters = collectMonitorProcessFilters();
+    }
+    const res = await apiPost('/api/mapbiomas/monitor/download', body);
+    const art = res.artifact;
+    document.getElementById('mbMonResult').innerHTML =
+      `Saved <code>${escapeHtml(art.local_path)}</code> (${(art.bytes_size/1024).toFixed(1)} KB, features: ${art.feature_count ?? 'zip'})`;
+    document.getElementById('mbOutputTitle').textContent = 'Monitor WFS Download Result';
+    document.getElementById('mbJsonOut').textContent = JSON.stringify(art, null, 2);
+    if (addToInventory) {
+      await addSourceByPath(art.local_path);
+      if (res.default_role && CONFIG.sources.length) {
+        updateSourceRole(CONFIG.sources.length - 1, res.default_role);
+      }
+      switchTab('sources');
+    }
+    toast('Monitor da Mineração layer downloaded!');
+  } catch (err) { toast('Monitor WFS error: ' + err.message, true); }
+}
+
+async function fetchMonitorStats() {
+  toast('Querying Monitor da Mineração statistics...');
+  try {
+    const kind = document.getElementById('mbMonStatKind').value;
+    const metric = document.getElementById('mbMonStatMetric').value;
+    const applyFilters = document.getElementById('mbMonStatsApplyFilters').checked;
+    const filters = (kind === 'processes' && applyFilters) ? collectMonitorProcessFilters() : {};
+    const res = await apiPost('/api/mapbiomas/monitor/stats', { kind, metric, filters });
+    document.getElementById('mbOutputTitle').textContent = `Monitor Stats — ${kind} / ${metric}`;
+    document.getElementById('mbOutputSaved').textContent = `Saved: ${res.saved.json_path}`;
+    document.getElementById('mbJsonOut').textContent = JSON.stringify(res.stats, null, 2);
+    toast('Monitor statistics loaded and saved!');
+  } catch (err) { toast('Monitor stats error: ' + err.message, true); }
+}
+
+async function loadBrasilCatalog(section) {
+  toast(`Loading MapBiomas Brasil ${section}...`);
+  try {
+    const res = await apiPost('/api/mapbiomas/brasil/catalog', { section });
+    document.getElementById('mbOutputTitle').textContent = `MapBiomas Brasil — ${section} (${res.items.length} items)`;
+    document.getElementById('mbOutputSaved').textContent = '';
+    document.getElementById('mbJsonOut').textContent = JSON.stringify(res.items.slice(0, 60), null, 2);
+    toast(`Loaded ${res.items.length} items from MapBiomas Brasil.`);
+  } catch (err) { toast('MapBiomas Brasil catalog error: ' + err.message, true); }
+}
+
+async function downloadBrasilVector(addToInventory) {
+  const kind = document.getElementById('mbBrDlKind').value;
+  const id = document.getElementById('mbBrDlId').value.trim();
+  if (!id) return toast('Enter a territory category ID (e.g. 4) or overlay typeKey (e.g. processos-minerais).', true);
+  toast('Downloading Shapefile ZIP from MapBiomas Brasil GCS...');
+  try {
+    const res = await apiPost('/api/mapbiomas/brasil/download', { kind, id });
+    const art = res.artifact;
+    document.getElementById('mbBrResult').innerHTML =
+      `Saved <code>${escapeHtml(art.local_path)}</code> (${(art.bytes_size/1024).toFixed(1)} KB)`;
+    document.getElementById('mbOutputTitle').textContent = 'MapBiomas Brasil Download Result';
+    document.getElementById('mbJsonOut').textContent = JSON.stringify(art, null, 2);
+    if (addToInventory) {
+      await addSourceByPath(art.local_path);
+      if (res.default_role && CONFIG.sources.length) {
+        updateSourceRole(CONFIG.sources.length - 1, res.default_role);
+      }
+      switchTab('sources');
+    }
+    toast('MapBiomas Brasil Shapefile downloaded!');
+  } catch (err) { toast('MapBiomas download error: ' + err.message, true); }
+}
+
+async function fetchBrasilStats() {
+  const metric = document.getElementById('mbBrStatMetric').value;
+  let params = {};
+  const raw = document.getElementById('mbBrStatParams').value.trim();
+  if (raw) {
+    try { params = JSON.parse(raw); } catch (e) { return toast('Invalid JSON query params: ' + e.message, true); }
+  }
+  toast('Querying MapBiomas Brasil statistics...');
+  try {
+    const res = await apiPost('/api/mapbiomas/brasil/stats', { metric, params });
+    document.getElementById('mbOutputTitle').textContent = `MapBiomas Brasil Stats — ${metric}`;
+    document.getElementById('mbOutputSaved').textContent = `Saved: ${res.saved.json_path}`;
+    document.getElementById('mbJsonOut').textContent = JSON.stringify(res.stats, null, 2);
+    toast('MapBiomas Brasil statistics loaded and saved!');
+  } catch (err) { toast('MapBiomas Brasil stats error: ' + err.message, true); }
 }
 
 function populatePresetControls() {
@@ -1407,33 +2216,215 @@ async function runBuild() {
       Config YAML: <code>${escapeHtml(rep.config_snapshot_path)}</code>
     `;
     toast('Inventory built and exported!');
+    if (IS_EMBED) {
+      window.parent.postMessage({ type: 'geotools:inventoryBuilt', report: rep }, '*');
+    }
     await runPreview();
   } catch (err) {
     toast('Build failed: ' + err.message, true);
   }
 }
 
-function renderPreviewResults(data) {
-  document.getElementById('kpiAois').textContent = data.total_aois;
-  document.getElementById('kpiRows').textContent = data.total_manifest_rows;
-  document.getElementById('kpiGroups').textContent = data.total_groups;
-  document.getElementById('kpiPairs').textContent = data.paired_aois;
+/* ---------- INVENTORY MAIN INDEX & STATISTICS ---------- */
+function populateInventoryMainSelector(mains, activePath) {
+  const sel = document.getElementById('invMainSelect');
+  const inp = document.getElementById('invMainPathInput');
+  if (!sel || !inp) return;
+  const list = Array.from(new Set([...(activePath ? [activePath] : []), ...(mains || [])].filter(Boolean)));
+  if (!list.length) {
+    sel.innerHTML = '<option value="">-- No inventory_main.json found --</option>';
+  } else {
+    sel.innerHTML = list.map(p => `<option value="${escapeHtml(p)}">${escapeHtml(p)}</option>`).join('');
+  }
+  if (activePath) {
+    sel.value = activePath;
+    inp.value = activePath;
+  }
+}
 
+function onInventoryMainSelectChanged() {
+  const val = document.getElementById('invMainSelect').value;
+  if (val) {
+    document.getElementById('invMainPathInput').value = val;
+    loadInventoryMainPath(val, false);
+  }
+}
+
+async function loadInventoryMainFromInput(refresh) {
+  const p = document.getElementById('invMainPathInput').value.trim();
+  if (!p) return toast('Enter a path to inventory_main.json (or use Scan Folder).', true);
+  await loadInventoryMainPath(p, refresh);
+}
+
+async function loadInventoryMainPath(mainPath, refresh = false, silent = false) {
+  if (!silent) toast(refresh ? 'Refreshing inventory statistics from disk...' : 'Loading inventory_main.json...');
+  try {
+    const data = await apiPost('/api/inventory-main/load', { path: mainPath, refresh: !!refresh });
+    PREVIEW_DATA = data;
+    populateInventoryMainSelector(PRESETS ? PRESETS.discovered_inventory_mains : [], data.main_path);
+    renderPreviewResults(data);
+    if (!silent) toast(`Loaded inventory index: ${(data.inventory && data.inventory.name) || data.main_path}`);
+  } catch (err) {
+    if (!silent) toast('Failed to load inventory index: ' + err.message, true);
+  }
+}
+
+async function scanDirectoryToMain() {
+  const raw = document.getElementById('invMainPathInput').value.trim();
+  let dir = raw;
+  if (dir.endsWith('inventory_main.json')) {
+    dir = dir.replace(/[/]?inventory_main[.]json$/, '');
+  }
+  if (!dir) dir = (PRESETS && PRESETS.workspace_dir) || '';
+  if (!dir) return toast('Enter an inventory folder path to scan.', true);
+  toast('Scanning inventory directory & generating inventory_main.json...');
+  try {
+    const data = await apiPost('/api/inventory-main/scan', { directory: dir });
+    PREVIEW_DATA = data;
+    if (PRESETS) {
+      const existing = PRESETS.discovered_inventory_mains || [];
+      if (!existing.includes(data.main_path)) existing.unshift(data.main_path);
+      PRESETS.discovered_inventory_mains = existing;
+    }
+    populateInventoryMainSelector(PRESETS ? PRESETS.discovered_inventory_mains : [], data.main_path);
+    renderPreviewResults(data);
+    toast(`Generated index: ${data.main_path}`);
+  } catch (err) {
+    toast('Directory scan failed: ' + err.message, true);
+  }
+}
+
+function renderPreviewResults(data) {
+  document.getElementById('kpiAois').textContent = data.total_aois ?? '—';
+  document.getElementById('kpiRows').textContent = data.total_manifest_rows ?? '—';
+  document.getElementById('kpiGroups').textContent = data.total_groups ?? '—';
+  document.getElementById('kpiPairs').textContent = data.paired_aois ?? '—';
+
+  const badge = document.getElementById('invMainBadge');
+  if (badge) {
+    if (data.inventory && data.inventory.name) {
+      const inv = data.inventory;
+      badge.innerHTML = `<strong>${escapeHtml(inv.name)}</strong> v${escapeHtml(inv.version || '1.0')} • <code>${escapeHtml(inv.layout || 'modular')}</code> • <code>${escapeHtml(inv.crs || '—')}</code>` +
+        (data.generated_utc ? ` • synced ${escapeHtml(data.generated_utc)}` : '');
+    } else {
+      badge.textContent = 'In-memory builder draft preview';
+    }
+  }
+
+  const candCard = document.getElementById('kpiCandidatesCard');
+  if (data.total_candidate_aois && data.total_candidate_aois !== data.total_aois) {
+    candCard.style.display = 'block';
+    document.getElementById('kpiCandidates').textContent = data.total_candidate_aois;
+  } else {
+    candCard.style.display = 'none';
+  }
+
+  // Review progress card (when linked review_hub exists).
+  const rp = data.review_progress;
+  const rpCard = document.getElementById('reviewProgressCard');
+  const kpiRevCard = document.getElementById('kpiReviewCard');
+  if (rp && rp.total_samples > 0) {
+    kpiRevCard.style.display = 'block';
+    document.getElementById('kpiReview').textContent = `${rp.accepted} / ${rp.goal_accepted || rp.total_samples}`;
+    rpCard.style.display = 'block';
+    const pctDone = rp.goal_accepted
+      ? Math.min(100, Math.round((rp.accepted / rp.goal_accepted) * 100))
+      : Math.round((rp.reviewed / rp.total_samples) * 100);
+    document.getElementById('reviewProgressMeta').textContent =
+      `Accepted: ${rp.accepted} | Rejected: ${rp.rejected} | Pending: ${rp.pending} | Total: ${rp.total_samples}` +
+      (rp.goal_accepted ? ` (Goal: ${rp.goal_accepted} accepted — ${pctDone}%)` : '');
+    document.getElementById('reviewProgressBars').innerHTML = `
+      <div class="bar-row">
+        <span style="width:140px;">Accepted Progress</span>
+        <div class="bar-track"><div class="bar-fill" style="width:${pctDone}%; background:var(--ok);"></div></div>
+        <span style="width:95px; text-align:right;">${rp.accepted} (${pctDone}%)</span>
+      </div>`;
+    const rTbl = document.getElementById('reviewBreakdownTable');
+    if (rp.breakdown && rp.breakdown.length) {
+      rTbl.innerHTML =
+        '<thead><tr><th>Sensor</th><th>Split</th><th>Class</th><th>Accepted</th><th>Rejected</th><th>Pending</th><th>Total</th></tr></thead>' +
+        '<tbody>' + rp.breakdown.map(b => `
+          <tr>
+            <td><code>${escapeHtml(b.sensor_id || '—')}</code></td>
+            <td>${escapeHtml(b.split || '—')}</td>
+            <td>${escapeHtml(b.class_candidate || '—')}</td>
+            <td style="color:var(--ok); font-weight:600;">${b.accepted}</td>
+            <td style="color:var(--danger);">${b.rejected}</td>
+            <td class="muted">${b.pending}</td>
+            <td>${b.total}</td>
+          </tr>`).join('') + '</tbody>';
+    } else {
+      rTbl.innerHTML = '';
+    }
+  } else {
+    kpiRevCard.style.display = 'none';
+    rpCard.style.display = 'none';
+  }
+
+  // Distribution breakdown bars (core + extra metadata distributions).
+  const splitDenom = Object.values(data.counts_by_split || {}).reduce((a, b) => a + b, 0) || data.total_aois || 1;
+  const classDenom = Object.values(data.counts_by_class || {}).reduce((a, b) => a + b, 0) || data.total_aois || 1;
+  const sensorDenom = Object.values(data.counts_by_sensor || {}).reduce((a, b) => a + b, 0) || data.total_manifest_rows || 1;
+  const sourceDenom = Object.values(data.counts_by_source || {}).reduce((a, b) => a + b, 0) || data.total_aois || 1;
   const sections = [
-    ['By Split', data.counts_by_split, data.total_aois],
-    ['By Class', data.counts_by_class, data.total_aois],
-    ['By Sensor (Manifest Rows)', data.counts_by_sensor, data.total_manifest_rows],
-    ['By Source', data.counts_by_source, data.total_aois],
+    ['By Split', data.counts_by_split, splitDenom],
+    ['By Class', data.counts_by_class, classDenom],
+    ['By Sensor (Manifest Rows)', data.counts_by_sensor, sensorDenom],
+    ['By Source', data.counts_by_source, sourceDenom],
   ];
+  Object.entries(data.extra_distributions || {}).forEach(([title, counts]) => {
+    const denom = Object.values(counts || {}).reduce((a, b) => a + b, 0) || 1;
+    sections.push([title, counts, denom]);
+  });
   document.getElementById('breakdownContainer').innerHTML = sections.map(([title, counts, total]) => {
-    const rows = Object.entries(counts || {}).map(([k, v]) => {
+    const entries = Object.entries(counts || {});
+    if (!entries.length) return '';
+    const rows = entries.map(([k, v]) => {
       const pct = total > 0 ? Math.round((v / total) * 100) : 0;
-      return `<div class="bar-row"><span style="width:120px; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(k)}</span>
+      return `<div class="bar-row"><span style="width:155px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(k)}">${escapeHtml(k)}</span>
         <div class="bar-track"><div class="bar-fill" style="width:${pct}%;"></div></div>
-        <span style="width:75px; text-align:right;">${v} (${pct}%)</span></div>`;
+        <span style="width:82px; text-align:right;">${v} (${pct}%)</span></div>`;
     }).join('');
-    return `<h3>${title}</h3>${rows || '<div class="muted">—</div>'}`;
-  }).join('');
+    return `<h3>${escapeHtml(title)}</h3>${rows}`;
+  }).join('') || '<div class="muted">No distributions available.</div>';
+
+  // File directory & GeoPackage layers card.
+  const filesCard = document.getElementById('invFilesCard');
+  const filesObj = data.files;
+  if (filesObj && ((filesObj.core && filesObj.core.length) || (filesObj.sources && filesObj.sources.length))) {
+    filesCard.style.display = 'block';
+    const allFiles = [
+      ...(filesObj.core || []),
+      ...(filesObj.sources || []),
+      ...(filesObj.runs || []),
+    ];
+    document.getElementById('invFilesMeta').textContent =
+      `${allFiles.length} registered paths • ${(data.layers || []).length} vector layers`;
+    document.getElementById('invFilesTable').innerHTML =
+      '<thead><tr><th>Role</th><th>Label</th><th>Path</th><th>Size</th><th>Status</th></tr></thead>' +
+      '<tbody>' + allFiles.map(f => `
+        <tr>
+          <td><span class="badge">${escapeHtml(f.role)}</span></td>
+          <td>${escapeHtml(f.label)}</td>
+          <td><code title="${escapeHtml(f.absolute_path || f.path)}">${escapeHtml(f.path)}</code></td>
+          <td class="muted">${f.is_dir ? 'DIR' : (f.size_mb != null ? f.size_mb + ' MB' : '—')}</td>
+          <td>${f.exists ? '<span style="color:var(--ok);">OK</span>' : '<span style="color:var(--danger);">Missing</span>'}</td>
+        </tr>`).join('') + '</tbody>';
+
+    document.getElementById('invLayersTable').innerHTML =
+      '<thead><tr><th>File</th><th>Layer</th><th>Geom</th><th>Features</th><th>CRS</th><th>Columns</th></tr></thead>' +
+      '<tbody>' + (data.layers || []).map(l => `
+        <tr>
+          <td><code>${escapeHtml(l.file)}</code></td>
+          <td><strong>${escapeHtml(l.layer)}</strong></td>
+          <td class="muted">${escapeHtml(l.geometry_type)}</td>
+          <td>${l.feature_count}</td>
+          <td class="muted">${escapeHtml(l.crs || '—')}</td>
+          <td class="muted" style="max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml((l.columns || []).join(', '))}">${(l.columns || []).length} cols</td>
+        </tr>`).join('') + '</tbody>';
+  } else {
+    filesCard.style.display = 'none';
+  }
 
   const tbl = document.getElementById('previewRowsTable');
   const cols = data.columns || [];
@@ -1525,6 +2516,11 @@ async function selectBrowserFile(filePath) {
   if (BROWSER_TARGET === 'filter') {
     document.getElementById('fltVal').value = filePath;
     document.getElementById('fltOp').value = 'exclude_file';
+  } else if (BROWSER_TARGET === 'inventory_main') {
+    document.getElementById('invMainPathInput').value = filePath;
+    if (filePath.endsWith('.json')) {
+      await loadInventoryMainPath(filePath, false);
+    }
   } else {
     await addSourceByPath(filePath);
   }
